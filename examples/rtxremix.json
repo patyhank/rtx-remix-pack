@@ -1,0 +1,8 @@
+{
+  "version": 2,
+  "settings": {
+    "sky.aurora": true,
+    "sky.auroraEverywhere": true,
+    "sky.auroraIntensity": 2
+  }
+}

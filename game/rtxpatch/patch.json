@@ -1,0 +1,20 @@
+{
+  "release": "v0.4.0-pre.16",
+  "sha256": "096ac1420c9d148491fbed25ad23b6c7965bdddb2b03cc53c365f9b93554ce70",
+  "name": "launcher-patch",
+  "adds": [
+    "assets/rtx-remix-renderer/lang/zh_tw.json",
+    "com/nvidia/rtxremix/minecraft/terrain/capture/BlockQuadEmitter$BlockShell.class",
+    "com/nvidia/rtxremix/minecraft/terrain/capture/BlockQuadEmitter$ShellCells.class",
+    "com/nvidia/rtxremix/minecraft/terrain/capture/BlockQuadEmitter$WaterShell.class",
+    "com/nvidia/rtxremix/minecraft/terrain/capture/MediumShell$Cells.class",
+    "com/nvidia/rtxremix/minecraft/terrain/capture/MediumShell.class",
+    "com/nvidia/rtxremix/minecraft/entity/ShulkerLid.class",
+    "com/nvidia/rtxremix/minecraft/mixin/ShulkerModelMixin.class",
+    "com/nvidia/rtxremix/minecraft/settings/RtxTypedValuesScreen$Row.class",
+    "com/nvidia/rtxremix/minecraft/settings/RtxTypedValuesScreen.class",
+    "com/nvidia/rtxremix/minecraft/settings/TypedValue$1.class",
+    "com/nvidia/rtxremix/minecraft/settings/TypedValue.class",
+    "com/nvidia/rtxremix/minecraft/settings/IndirectLightSettings.class"
+  ]
+}

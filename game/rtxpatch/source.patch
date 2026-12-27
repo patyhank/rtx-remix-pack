@@ -1,0 +1,1815 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index efeb606..b6bc4b2 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -327,7 +327,11 @@ Minecraft's SDL/OpenGL window by default; `-Drtxremix.presentation=parent`
+ selects the original host. Invalid values warn and use the default child host.
+ Mirrored input never bubbles into SDL twice, and
+ cursor messages stay with SDL. `GlSurfaceMixin` records the completed texture's
+-existing framebuffer for the GL-to-Vulkan copy. Window operations run on SDL's
++existing framebuffer for the GL-to-Vulkan copy. Every rendered frame is presented
++exactly once, since the runtime starts a new image only after a present: when a host
++renders again without presenting, as Flashback's video export does between updates of
++its progress screen, `GameRendererMixin` ends the pending frame off screen
++(`finishUnpresentedFrame`) before the next one is extracted. Window operations run on SDL's
+ owner thread; `WindowMixin` completes parent destruction synchronously before
+ the deferred native shutdown, including when an event-thread mod queues SDL
+ operations. Independent teardown steps report accumulated errors after release;
+@@ -1183,6 +1187,10 @@ diluting the sampler's candidate pool.
+ 
+ ## Invariants
+ 
++- The surface around glass, ice and water stays closed. A side of a medium is never
++  moved off the block grid by itself: `MediumShell` moves the corner, for every face
++  that uses it, in every block around it. A strip left open between two faces lets a
++  ray in with no surface to leave through, and it shows as a thin white line.
+ - Every Remix handle is created, updated, and destroyed on the render thread;
+   workers hand over CPU data through bounded, generation-tagged queues
+   (`BlockDataQueue`, `ChunkManager`).
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 0e72682..76a7bd5 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -11,6 +11,27 @@ also part of every mod file name.
+ 
+ ## Unreleased
+ 
++### Fixed
++
++- Videos exported with Flashback no longer repeat frames: the export renders
++  several frames for each one it shows in the window, and Remix drew a new image
++  only for those shown
++- **Type Values** on the settings pages: type exact numbers instead of dragging
++  sliders and apply them together; the Block Lights page can set every row at
++  once
++- **Bounce Frames** under Lighting shortens how long shaded places keep changing
++  brightness while the camera is still
++- Waterlogged slabs, stairs, trapdoors, copper grates and leaves no longer show
++  dots or dark patches: the water's face stays behind the block's own
++- Closed shulker boxes no longer show a black hole in each side
++- **Auto Brightness** on the Image & Exposure page can be turned off, so the
++  image keeps one brightness wherever you look
++- Fire, chains, lanterns and other textures with transparent parts no longer break
++  into black squares and white bars at low angles with a pack that gives them a
++  height map
++- The edges of glass, ice and water that touch each other no longer show thin
++  white lines
++
+ ## 0.4.0-pre.16 - 2026-12-24
+ 
+ ### Added
+diff --git a/docs/RESOURCE_PACKS.md b/docs/RESOURCE_PACKS.md
+index d9503c1..2b80f4a 100644
+--- a/docs/RESOURCE_PACKS.md
++++ b/docs/RESOURCE_PACKS.md
+@@ -58,7 +58,7 @@ Sidecars sit beside the texture they describe and take its name plus a suffix:
+ |---|---|---|
+ | `_n` | R, G | Normal X and Y. Z is reconstructed from them |
+ | `_n` | B | Ambient occlusion, multiplied into the base colour |
+-| `_n` | A | Height, used for parallax with a displacement of 0.25 blocks on terrain and 0.02 on particles |
++| `_n` | A | Height, used for parallax with a displacement of 0.25 blocks on terrain and 0.02 on particles. Ignored on a sprite with transparent texels, such as fire, chains or leaves, which stays flat |
+ | `_s` | R | Perceptual smoothness, converted to roughness as `(1 - R/255)` squared |
+ | `_s` | G | Reflectance. `230` and above is metal, below it is not. There is no coloured reflectance and no metal index |
+ | `_s` | B | Subsurface scattering. `65` and above enables it and sets the thickness, rescaled so 65 is none and 255 is full. The porosity range below 65 is ignored |
+diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
+index f6fc5ee..60263b3 100644
+--- a/docs/SETTINGS.md
++++ b/docs/SETTINGS.md
+@@ -122,11 +122,20 @@ room lit only by them can be darker than one with separate lights. At 1 a light
+ block lights about as far as a torch of the same light level: a glowing block
+ such as a sea lantern, and a lantern's glass, shine from just outside their faces.
+ 
++**Type Values**, on this page and on every category page with sliders, shows the
++same rows as text boxes: type a number, press Tab for the next, and Enter or Done
++applies them all. Here **Set All To** fills every row with one number. A number
++outside a row's range is brought to the nearest end, and Cancel changes nothing.
++
+ The table commits changed rows together when you leave, then updates the
+ loaded block lights in place over the next few frames; terrain is not rebuilt.
+ It has its own Reset: the Lighting page's Reset does not reach into it, but
+ Reset All on the landing page does.
+ 
++**Bounce Frames** is how many frames light bounced off surfaces is averaged over.
++At the default 1000, shaded places can go on changing brightness for many seconds
++with the camera still. Lower settles sooner; too low may shimmer.
++
+ **Underwater Torches**, under Held Lights, decides what water does to a torch
+ of any kind but redstone in a hand. Off, the default, puts the flame, its
+ glow and its light out while the holder's eyes are under water, and they
+@@ -142,6 +151,10 @@ session. Only these controls and Smooth Relief Maps on the Materials page have
+ that rule; see [Where A Setting Can Come From](#where-a-setting-can-come-from)
+ below.
+ 
++**Auto Brightness** brightens the image in dark places and darkens it in bright
++ones. Off, the image keeps one brightness, halfway between the two, and Exposure
++sets it.
++
+ **Lens** draws a camera lens over the path-traced image. Depth of Field blurs
+ what is nearer or farther than the block under the crosshair, focusing over a
+ third of a second as an eye would; your own hand stays sharp. Depth of Field
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/RemixRenderer.java b/src/main/java/com/nvidia/rtxremix/minecraft/RemixRenderer.java
+index b37fd42..bfe5392 100644
+--- a/src/main/java/com/nvidia/rtxremix/minecraft/RemixRenderer.java
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/RemixRenderer.java
+@@ -1655,6 +1655,24 @@ public class RemixRenderer {
+      * per run rather than once per frame.
+      */
+     public void presentFrameVk() {
++        presentFrame(true);
++    }
++
++    /**
++     * Ends the submitted frame if the host never presented it. Remix starts a new image
++     * only after a present, and answers another submit before that with the old one. A
++     * host may render several frames per present: Flashback's video export presents only
++     * to refresh its progress screen, and not at all while the window is minimized. The
++     * window keeps its picture, since the host has not drawn a new one for it. Call
++     * before anything of the next frame is extracted.
++     */
++    public void finishUnpresentedFrame() {
++        if (initialized && submitFrameCalled) {
++            presentFrame(false);
++        }
++    }
++
++    private void presentFrame(boolean showInWindow) {
+         if (!FAULT_IN_REMIX_CALL.isEmpty() && presentedFrames == FAULT_IN_REMIX_CALL_FRAME) {
+             faultInRemixCall();
+         }
+@@ -1669,7 +1687,7 @@ public class RemixRenderer {
+             }
+             PresentInfo presentInfo = new PresentInfo();
+             presentInfo.hwndOverride = windowHandle;
+-            presentInfo.skipVulkanSwapchain = 0;
++            presentInfo.skipVulkanSwapchain = showInWindow ? 0 : 1;
+             presentInfo.interopFlipY = 1;
+             presentInfo.clientDoneSemaphore_ValueToWait =
+                     interop.getClientDoneSemaphoreValue();
+@@ -1677,7 +1695,7 @@ public class RemixRenderer {
+             try (ProfileScope ignored = ProfileScope.begin("Remix.Present")) {
+                 remixApi.present(presentInfo);
+             }
+-            if (presentationWindow != null) presentationWindow.show();
++            if (showInWindow && presentationWindow != null) presentationWindow.show();
+             presentedFrames++;
+             submitFrameCalled = false;
+         } catch (Exception e) {
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/RuntimeOptionCheck.java b/src/main/java/com/nvidia/rtxremix/minecraft/RuntimeOptionCheck.java
+index f01abd4..93c7f85 100644
+--- a/src/main/java/com/nvidia/rtxremix/minecraft/RuntimeOptionCheck.java
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/RuntimeOptionCheck.java
+@@ -30,6 +30,7 @@ final class RuntimeOptionCheck {
+ 
+     /** The options the mod's code writes by name; {@code RuntimeOptionCheckTest} keeps it whole. */
+     static final List<String> SET_IN_CODE = List.of(
++            "rtx.autoExposure.enabled",
+             "rtx.autoExposure.evMaxValue",
+             "rtx.autoExposure.evMinValue",
+             "rtx.crashReporting.sentryTags",
+@@ -40,6 +41,7 @@ final class RuntimeOptionCheck {
+             "rtx.materials.smoothReliefMapFiltering",
+             "rtx.neuralRadianceCache.resetHistory",
+             "rtx.showUI",
++            "rtx.spatiallyHashedRadianceCache.maxNumFramesToAccumulate",
+             "rtx.spatiallyHashedRadianceCache.resetHistory");
+ 
+     /** A name no runtime has: if it resolves, the runtime cannot tell, and nothing is checked. */
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/entity/RemixEntitySubmitter.java b/src/main/java/com/nvidia/rtxremix/minecraft/entity/RemixEntitySubmitter.java
+index 6a03744..2a26b05 100644
+--- a/src/main/java/com/nvidia/rtxremix/minecraft/entity/RemixEntitySubmitter.java
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/entity/RemixEntitySubmitter.java
+@@ -2722,7 +2722,7 @@ public class RemixEntitySubmitter {
+                 try {
+                     if (nImg != null) {
+                         LabPBRConverter.blitNormal(normalData, w, nImg, x, y, spriteW, spriteH);
+-                        LabPBRConverter.blitHeight(heightData, w, nImg, x, y, spriteW, spriteH);
++                        LabPBRConverter.blitHeight(heightData, w, pixels, nImg, x, y, spriteW, spriteH);
+                         LabPBRConverter.applyAO(pixels, w, nImg, x, y, spriteW, spriteH);
+                         LabPBRConverter.applyAO(sssAlbedoData, w, nImg, x, y, spriteW, spriteH);
+                         hasNormal = true;
+@@ -2956,8 +2956,9 @@ public class RemixEntitySubmitter {
+         if (nImg != null) {
+             byte[] normalData = new byte[w * h * 4];
+             byte[] heightData = new byte[w * h];
++            Arrays.fill(heightData, (byte) 255);
+             LabPBRConverter.blitNormal(normalData, w, nImg, 0, 0, w, h);
+-            LabPBRConverter.blitHeight(heightData, w, nImg, 0, 0, w, h);
++            LabPBRConverter.blitHeight(heightData, w, albedoRGBA, nImg, 0, 0, w, h);
+             textures.normal = uploadAndOwn(textures, "entity_n_" + textureName, normalData, w, h,
+                     TextureFormat.RGBA8_UNORM, TexturePurpose.NORMAL_DX);
+             textures.height = uploadAndOwn(textures, "entity_h_" + textureName, heightData, w, h,
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/entity/ShulkerLid.java b/src/main/java/com/nvidia/rtxremix/minecraft/entity/ShulkerLid.java
+new file mode 100644
+index 0000000..98c4395
+--- /dev/null
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/entity/ShulkerLid.java
+@@ -0,0 +1,27 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.nvidia.rtxremix.minecraft.entity;
++
++import net.minecraft.client.model.geom.builders.CubeDeformation;
++
++/**
++ * The gap between a shulker box's lid and its base.
++ *
++ * <p>The two interlock: each side of the lid has a notch of transparent texels, which the
++ * base fills, and vanilla draws both on one plane. The runtime passes a ray through a
++ * transparent texel by restarting it a little beyond the surface, up to 4 mm, so a ray
++ * through the notch started behind the base's face too and every closed box showed a black
++ * hole into its unlit inside. The lid's sides stand 1/128 of a block outside the base's
++ * instead, as touching glass does ({@code BlockQuadEmitter.CONTACT_FACE_INSET}). Its top
++ * stays where it is, against the block above.
++ */
++public final class ShulkerLid {
++
++    /** In model pixels, sixteen to a block. */
++    static final float GAP_PIXELS = 16f / 128f;
++    public static final CubeDeformation GAP = new CubeDeformation(GAP_PIXELS, 0f, GAP_PIXELS);
++
++    private ShulkerLid() { }
++}
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/mixin/GameRendererMixin.java b/src/main/java/com/nvidia/rtxremix/minecraft/mixin/GameRendererMixin.java
+index c53f182..f956b15 100644
+--- a/src/main/java/com/nvidia/rtxremix/minecraft/mixin/GameRendererMixin.java
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/mixin/GameRendererMixin.java
+@@ -138,12 +138,16 @@ public abstract class GameRendererMixin {
+     }
+ 
+     /**
+-     * Before the frame's GUI is extracted, so the screens' hover state already
+-     * matches input capture when they are drawn.
++     * Before anything of the frame is extracted: a frame the host rendered but never
++     * presented is ended first, and the screens' hover state already matches input
++     * capture when they are drawn.
+      */
+     @Inject(method = "extract", at = @At("HEAD"))
+-    private void rtxremix$followRemixMenuVisibility(DeltaTracker deltaTracker, boolean advanceGameTime,
+-                                                    CallbackInfo ci) {
++    private void rtxremix$beginFrame(DeltaTracker deltaTracker, boolean advanceGameTime, CallbackInfo ci) {
++        RemixRenderer renderer = RtxRemixMod.renderer;
++        if (renderer != null) {
++            renderer.finishUnpresentedFrame();
++        }
+         RtxRemixMod.followRemixMenuVisibility();
+         RtxRemixMod.advanceSceneOrigin();
+     }
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/mixin/ShulkerModelMixin.java b/src/main/java/com/nvidia/rtxremix/minecraft/mixin/ShulkerModelMixin.java
+new file mode 100644
+index 0000000..6bac17d
+--- /dev/null
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/mixin/ShulkerModelMixin.java
+@@ -0,0 +1,27 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.nvidia.rtxremix.minecraft.mixin;
++
++import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
++import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
++import com.nvidia.rtxremix.minecraft.entity.ShulkerLid;
++import net.minecraft.client.model.geom.builders.CubeListBuilder;
++import net.minecraft.client.model.monster.shulker.ShulkerModel;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++
++/** Stands the lid of a shulker and a shulker box off its base; see {@link ShulkerLid}. */
++@Mixin(ShulkerModel.class)
++public class ShulkerModelMixin {
++
++    @WrapOperation(method = "createShellMesh", at = @At(value = "INVOKE",
++            target = "Lnet/minecraft/client/model/geom/builders/CubeListBuilder;addBox(FFFFFF)Lnet/minecraft/client/model/geom/builders/CubeListBuilder;",
++            ordinal = 0))
++    private static CubeListBuilder rtxremix$standLidOffBase(CubeListBuilder builder,
++            float x, float y, float z, float width, float height, float depth,
++            Operation<CubeListBuilder> original) {
++        return builder.addBox(x, y, z, width, height, depth, ShulkerLid.GAP);
++    }
++}
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/settings/BlockLightMultiplierSlider.java b/src/main/java/com/nvidia/rtxremix/minecraft/settings/BlockLightMultiplierSlider.java
+index 966cc53..b38864b 100644
+--- a/src/main/java/com/nvidia/rtxremix/minecraft/settings/BlockLightMultiplierSlider.java
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/settings/BlockLightMultiplierSlider.java
+@@ -18,6 +18,7 @@ class BlockLightMultiplierSlider extends AbstractSliderButton {
+ 
+     private final RtxSetting<Double> setting;
+     private double pendingMultiplier;
++    private boolean moved;
+ 
+     BlockLightMultiplierSlider(RtxSetting<Double> setting) {
+         super(0, 0, 150, 20, Component.empty(), positionFromMultiplier(setting.get()));
+@@ -39,11 +40,13 @@ class BlockLightMultiplierSlider extends AbstractSliderButton {
+ 
+     @Override
+     protected void applyValue() {
++        moved = true;
+         pendingMultiplier = multiplierFromPosition(value);
+     }
+ 
+     boolean commit() {
+-        if (Float.compare(setting.get().floatValue(), (float) pendingMultiplier) == 0) {
++        // Unmoved, it only rounds a typed value to a slider position.
++        if (!moved || Float.compare(setting.get().floatValue(), (float) pendingMultiplier) == 0) {
+             return false;
+         }
+         setting.apply(pendingMultiplier);
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/settings/IndirectLightSettings.java b/src/main/java/com/nvidia/rtxremix/minecraft/settings/IndirectLightSettings.java
+new file mode 100644
+index 0000000..630cdcd
+--- /dev/null
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/settings/IndirectLightSettings.java
+@@ -0,0 +1,40 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.nvidia.rtxremix.minecraft.settings;
++
++import java.util.function.BiConsumer;
++
++/**
++ * How many frames Remix's radiance cache averages bounced light over. A long average is smooth,
++ * but shaded places go on changing brightness for as long with the camera still.
++ *
++ * <p>ReSTIR GI keeps no such cache, but the runtime cannot run sparse rendering with it, which
++ * costs far more frames than it is worth here.
++ */
++final class IndirectLightSettings {
++
++    static final String FRAMES_KEY = "rtx.spatiallyHashedRadianceCache.maxNumFramesToAccumulate";
++    static final int MIN_FRAMES = 50;
++    static final int MAX_FRAMES = 1000;
++    /** What the shipped rtx.conf sets. */
++    static final int DEFAULT_FRAMES = 1000;
++
++    private final BiConsumer<String, String> setConfigVariable;
++    private int frames = DEFAULT_FRAMES;
++
++    IndirectLightSettings(BiConsumer<String, String> setConfigVariable) {
++        this.setConfigVariable = setConfigVariable;
++    }
++
++    int getFrames() {
++        return frames;
++    }
++
++    void setFrames(int value) {
++        if (value == frames) return;
++        frames = value;
++        setConfigVariable.accept(FRAMES_KEY, Integer.toString(value));
++    }
++}
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/settings/PostProcessingSettings.java b/src/main/java/com/nvidia/rtxremix/minecraft/settings/PostProcessingSettings.java
+index 9ad163a..803b59f 100644
+--- a/src/main/java/com/nvidia/rtxremix/minecraft/settings/PostProcessingSettings.java
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/settings/PostProcessingSettings.java
+@@ -18,12 +18,21 @@ public final class PostProcessingSettings {
+     private static final String HIGHLIGHTS_KEY = "rtx.localtonemap.highlights";
+     private static final String LOW_LIGHT_ADAPTATION_KEY = "rtx.autoExposure.evMinValue";
+     private static final String HIGH_LIGHT_ADAPTATION_KEY = "rtx.autoExposure.evMaxValue";
++    private static final String EYE_ADAPTATION_KEY = "rtx.autoExposure.enabled";
+ 
+     private static final float DEFAULT_EXPOSURE = 0.21405728f;
+     private static final float DEFAULT_SHADOWS = 1.4f;
+     private static final float DEFAULT_HIGHLIGHTS = 2.5f;
+     private static final float DEFAULT_LOW_LIGHT_ADAPTATION = -2.5f;
+     private static final float DEFAULT_HIGH_LIGHT_ADAPTATION = 1.5f;
++    /**
++     * What eye adaptation multiplies the image by halfway between its two authored bounds.
++     * With adaptation off the runtime multiplies by 1, which leaves caves and nights near
++     * black, so the exposure carries this instead and the image keeps a middling brightness.
++     * The runtime maps a luminance of 2^EV / 8 to a middle grey of 0.18.
++     */
++    static final float FIXED_EXPOSURE_GAIN = (float) (0.18 / (0.82 / 8.0
++            * Math.pow(2.0, (DEFAULT_LOW_LIGHT_ADAPTATION + DEFAULT_HIGH_LIGHT_ADAPTATION) / 2.0)));
+ 
+     private final BiConsumer<String, String> configWriter;
+ 
+@@ -32,6 +41,7 @@ public final class PostProcessingSettings {
+     private float highlightsLevel = DEFAULT_HIGHLIGHTS;
+     private float lowLightAdaptation = DEFAULT_LOW_LIGHT_ADAPTATION;
+     private float highLightAdaptation = DEFAULT_HIGH_LIGHT_ADAPTATION;
++    private boolean eyeAdaptation = true;
+ 
+     public PostProcessingSettings(BiConsumer<String, String> configWriter) {
+         this.configWriter = configWriter;
+@@ -43,7 +53,23 @@ public final class PostProcessingSettings {
+ 
+     public void setExposure(float value) {
+         exposure = value;
+-        apply(EXPOSURE_KEY, value);
++        applyExposure();
++    }
++
++    public boolean isEyeAdaptation() {
++        return eyeAdaptation;
++    }
++
++    /** Whether the image brightens and darkens with what is in view, or keeps one exposure. */
++    public void setEyeAdaptation(boolean enabled) {
++        if (enabled == eyeAdaptation) return;
++        eyeAdaptation = enabled;
++        configWriter.accept(EYE_ADAPTATION_KEY, Boolean.toString(enabled));
++        applyExposure();
++    }
++
++    private void applyExposure() {
++        apply(EXPOSURE_KEY, eyeAdaptation ? exposure : exposure * FIXED_EXPOSURE_GAIN);
+     }
+ 
+     public float getShadowLevel() {
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/settings/RtxBlockLightsScreen.java b/src/main/java/com/nvidia/rtxremix/minecraft/settings/RtxBlockLightsScreen.java
+index 590f1f2..eb757f7 100644
+--- a/src/main/java/com/nvidia/rtxremix/minecraft/settings/RtxBlockLightsScreen.java
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/settings/RtxBlockLightsScreen.java
+@@ -67,6 +67,11 @@ final class RtxBlockLightsScreen extends OptionsSubScreen {
+     @Override
+     protected void addFooter() {
+         LinearLayout footer = LinearLayout.horizontal().spacing(8);
++        footer.addChild(Button.builder(
++                        Component.translatable("rtxremix.settings.type"), button -> typeValues())
++                .tooltip(Tooltip.create(Component.translatable("rtxremix.settings.type.tip")))
++                .width(98)
++                .build());
+         footer.addChild(Button.builder(
+                         Component.translatable("rtxremix.settings.reset"), button -> confirmReset())
+                 .tooltip(Tooltip.create(Component.translatable("rtxremix.settings.reset.tip")))
+@@ -76,6 +81,25 @@ final class RtxBlockLightsScreen extends OptionsSubScreen {
+         this.layout.addToFooter(footer);
+     }
+ 
++    private void typeValues() {
++        applied(commitPendingValues());
++        this.minecraft.gui.setScreen(new RtxTypedValuesScreen(
++                this.title,
++                settings.group(SettingGroup.BLOCK_LIGHTS),
++                true,
++                this::applied,
++                () -> new RtxBlockLightsScreen(this.lastScreen, settings, saveSettings)));
++    }
++
++    private void applied(boolean changed) {
++        if (saveSettings != null) {
++            saveSettings.run();
++        }
++        if (changed) {
++            RtxRemixMod.refreshBlockLightIntensities();
++        }
++    }
++
+     private boolean commitPendingValues() {
+         boolean changed = false;
+         for (BlockLightMultiplierSlider slider : sliders) {
+@@ -109,13 +133,7 @@ final class RtxBlockLightsScreen extends OptionsSubScreen {
+ 
+     @Override
+     public void onClose() {
+-        boolean changed = commitPendingValues();
+-        if (saveSettings != null) {
+-            saveSettings.run();
+-        }
+-        if (changed) {
+-            RtxRemixMod.refreshBlockLightIntensities();
+-        }
++        applied(commitPendingValues());
+         this.minecraft.gui.setScreen(this.lastScreen);
+     }
+ }
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/settings/RtxSettingsCategoryScreen.java b/src/main/java/com/nvidia/rtxremix/minecraft/settings/RtxSettingsCategoryScreen.java
+index 3cc1982..5d574f1 100644
+--- a/src/main/java/com/nvidia/rtxremix/minecraft/settings/RtxSettingsCategoryScreen.java
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/settings/RtxSettingsCategoryScreen.java
+@@ -88,6 +88,14 @@ final class RtxSettingsCategoryScreen extends OptionsSubScreen {
+     @Override
+     protected void addFooter() {
+         LinearLayout footer = LinearLayout.horizontal().spacing(8);
++        List<RtxSetting<?>> numbers = numbers();
++        if (!numbers.isEmpty()) {
++            footer.addChild(Button.builder(
++                            Component.translatable("rtxremix.settings.type"), button -> typeValues(numbers))
++                    .tooltip(Tooltip.create(Component.translatable("rtxremix.settings.type.tip")))
++                    .width(98)
++                    .build());
++        }
+         footer.addChild(Button.builder(
+                         Component.translatable("rtxremix.settings.reset"), button -> confirmReset())
+                 .tooltip(Tooltip.create(Component.translatable("rtxremix.settings.reset.tip")))
+@@ -97,6 +105,29 @@ final class RtxSettingsCategoryScreen extends OptionsSubScreen {
+         this.layout.addToFooter(footer);
+     }
+ 
++    private List<RtxSetting<?>> numbers() {
++        List<RtxSetting<?>> numbers = new ArrayList<>();
++        for (SettingGroup group : resettableGroups(category)) {
++            numbers.addAll(TypedValue.typable(settings.group(group)));
++        }
++        return numbers;
++    }
++
++    private void typeValues(List<RtxSetting<?>> numbers) {
++        this.list.applyUnsavedChanges();
++        this.minecraft.gui.setScreen(new RtxTypedValuesScreen(
++                this.title,
++                numbers,
++                false,
++                changed -> {
++                    if (saveSettings != null) {
++                        saveSettings.run();
++                    }
++                },
++                // Its onClose commits material changes, as after moving a slider.
++                () -> new RtxSettingsCategoryScreen(this.lastScreen, settings, saveSettings, category)));
++    }
++
+     private void confirmReset() {
+         this.minecraft.gui.setScreen(new ConfirmScreen(confirmed -> {
+             if (confirmed) {
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/settings/RtxSettingsFactory.java b/src/main/java/com/nvidia/rtxremix/minecraft/settings/RtxSettingsFactory.java
+index f2200e8..157792d 100644
+--- a/src/main/java/com/nvidia/rtxremix/minecraft/settings/RtxSettingsFactory.java
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/settings/RtxSettingsFactory.java
+@@ -80,6 +80,8 @@ public final class RtxSettingsFactory {
+         ChunkManager chunks = renderer.getChunkManager();
+         RemixEntityPass entities = renderer.getEntityPass();
+         PostProcessingSettings postProcessing = renderer.getPostProcessingSettings();
++        IndirectLightSettings indirectLight =
++                new IndirectLightSettings(renderer.getRemixApi()::setConfigVariable);
+ 
+         // --- Render distances (live-bound to managers) ---
+         list.add(RtxSetting.ofBool("dist.autoFade", SettingGroup.RENDER_DISTANCE,
+@@ -354,6 +356,13 @@ public final class RtxSettingsFactory {
+                     if (BlockQuadEmitter.setDrawsCancelledBlocks(draw)) RtxRemixMod.rebuildLoadedTerrain();
+                 }));
+ 
++        // --- Bounced light ---
++        list.add(RtxSetting.ofInt("light.bounceFrames", SettingGroup.BOUNCED_LIGHT,
++                "rtxremix.setting.light.bounceFrames", "rtxremix.setting.light.bounceFrames.tip",
++                IndirectLightSettings.MIN_FRAMES, IndirectLightSettings.MAX_FRAMES,
++                IndirectLightSettings.DEFAULT_FRAMES,
++                indirectLight::getFrames, indirectLight::setFrames));
++
+         // --- Tonemapping ---
+         list.add(floatSetting("post.exposure", SettingGroup.TONEMAPPING,
+                 "rtxremix.setting.post.exposure", 0.0, 2.0,
+@@ -366,6 +375,9 @@ public final class RtxSettingsFactory {
+                 postProcessing::getHighlightsLevel, postProcessing::setHighlightsLevel));
+ 
+         // --- Eye adaptation ---
++        list.add(RtxSetting.ofBool("post.eyeAdaptation", SettingGroup.EYE_ADAPTATION,
++                "rtxremix.setting.post.eyeAdaptation", "rtxremix.setting.post.eyeAdaptation.tip",
++                true, postProcessing::isEyeAdaptation, postProcessing::setEyeAdaptation));
+         list.add(floatSetting("post.lowLightAdaptation", SettingGroup.EYE_ADAPTATION,
+                 "rtxremix.setting.post.lowLightAdaptation", -5.0, 5.0,
+                 postProcessing::getLowLightAdaptation, postProcessing::setLowLightAdaptation));
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/settings/RtxTypedValuesScreen.java b/src/main/java/com/nvidia/rtxremix/minecraft/settings/RtxTypedValuesScreen.java
+new file mode 100644
+index 0000000..7c78d10
+--- /dev/null
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/settings/RtxTypedValuesScreen.java
+@@ -0,0 +1,144 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.nvidia.rtxremix.minecraft.settings;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.function.Consumer;
++import java.util.function.Supplier;
++import net.minecraft.ChatFormatting;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.components.Button;
++import net.minecraft.client.gui.components.EditBox;
++import net.minecraft.client.gui.components.StringWidget;
++import net.minecraft.client.gui.components.Tooltip;
++import net.minecraft.client.gui.layouts.LinearLayout;
++import net.minecraft.client.gui.screens.Screen;
++import net.minecraft.client.gui.screens.options.OptionsSubScreen;
++import net.minecraft.client.input.KeyEvent;
++import net.minecraft.network.chat.CommonComponents;
++import net.minecraft.network.chat.Component;
++
++/**
++ * Every number of one settings page as a text box: Tab goes to the next, Enter or Done applies
++ * them together, and Cancel or Escape leaves them as they were.
++ */
++final class RtxTypedValuesScreen extends OptionsSubScreen {
++
++    private static final int VALID_COLOR = EditBox.DEFAULT_TEXT_COLOR;
++    private static final int INVALID_COLOR = 0xFFFF5555;
++
++    private record Row(RtxSetting<?> setting, String shown, EditBox box) { }
++
++    private final List<RtxSetting<?>> settings;
++    private final boolean setAll;
++    private final Consumer<Boolean> applied;
++    private final Supplier<Screen> back;
++    private final List<Row> rows = new ArrayList<>();
++    private Button done;
++
++    /**
++     * @param setAll whether a first box fills all the others, for a page whose rows share one unit
++     * @param applied told after Done whether any value changed
++     * @param back a fresh copy of the page this one was opened from, so its sliders show the new values
++     */
++    RtxTypedValuesScreen(Component page, List<RtxSetting<?>> settings, boolean setAll,
++                         Consumer<Boolean> applied, Supplier<Screen> back) {
++        super(null, Minecraft.getInstance().options,
++                Component.translatable("rtxremix.settings.type.title", page));
++        this.settings = settings;
++        this.setAll = setAll;
++        this.applied = applied;
++        this.back = back;
++    }
++
++    @Override
++    protected void addOptions() {
++        rows.clear();
++        if (setAll) {
++            Component label = Component.translatable("rtxremix.settings.type.all");
++            EditBox box = new EditBox(this.font, 150, 20, label);
++            box.setTooltip(Tooltip.create(Component.translatable("rtxremix.settings.type.all.tip")));
++            box.setResponder(this::fillAll);
++            this.list.addSmall(new StringWidget(150, 20,
++                    label.copy().withStyle(ChatFormatting.BOLD), this.font), box);
++        }
++        for (RtxSetting<?> setting : settings) {
++            Component label = Component.translatable(setting.labelKey());
++            Tooltip tooltip = Tooltip.create(CommonComponents.joinLines(
++                    Component.translatable(setting.tooltipKey()),
++                    Component.translatable("rtxremix.settings.type.range",
++                            TypedValue.text(setting.min()), TypedValue.text(setting.max()))));
++            StringWidget name = new StringWidget(150, 20, label, this.font);
++            name.setTooltip(tooltip);
++            EditBox box = new EditBox(this.font, 150, 20, label);
++            box.setTooltip(tooltip);
++            String shown = TypedValue.text(((Number) setting.get()).doubleValue());
++            box.setValue(shown);
++            box.moveCursorToStart(false);
++            rows.add(new Row(setting, shown, box));
++            box.setResponder(text -> checkRows());
++            this.list.addSmall(name, box);
++        }
++    }
++
++    @Override
++    protected void addFooter() {
++        LinearLayout footer = LinearLayout.horizontal().spacing(8);
++        done = footer.addChild(Button.builder(CommonComponents.GUI_DONE, button -> accept()).width(98).build());
++        footer.addChild(Button.builder(CommonComponents.GUI_CANCEL, button -> onClose()).width(98).build());
++        this.layout.addToFooter(footer);
++    }
++
++    private void fillAll(String text) {
++        if (!text.isBlank()) {
++            rows.forEach(row -> row.box().setValue(text));
++        }
++    }
++
++    private boolean checkRows() {
++        boolean valid = true;
++        for (Row row : rows) {
++            boolean number = TypedValue.parse(row.box().getValue(),
++                    row.setting().min(), row.setting().max()).isPresent();
++            row.box().setTextColor(number ? VALID_COLOR : INVALID_COLOR);
++            valid &= number;
++        }
++        if (done != null) {
++            done.active = valid;
++        }
++        return valid;
++    }
++
++    private void accept() {
++        if (!checkRows()) {
++            return;
++        }
++        boolean changed = false;
++        for (Row row : rows) {
++            // An untouched box shows a rounded value, which must not replace the exact one.
++            if (!row.box().getValue().equals(row.shown())) {
++                changed |= TypedValue.apply(row.setting(), row.box().getValue());
++            }
++        }
++        applied.accept(changed);
++        this.minecraft.gui.setScreen(back.get());
++    }
++
++    @Override
++    public boolean keyPressed(KeyEvent event) {
++        // Enter on a focused button presses that button, Cancel included.
++        if (event.isConfirmation() && this.list != null && getFocused() == this.list) {
++            accept();
++            return true;
++        }
++        return super.keyPressed(event);
++    }
++
++    @Override
++    public void onClose() {
++        this.minecraft.gui.setScreen(back.get());
++    }
++}
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/settings/SettingGroup.java b/src/main/java/com/nvidia/rtxremix/minecraft/settings/SettingGroup.java
+index b321c4f..c00308d 100644
+--- a/src/main/java/com/nvidia/rtxremix/minecraft/settings/SettingGroup.java
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/settings/SettingGroup.java
+@@ -12,6 +12,7 @@ public enum SettingGroup {
+     SKY_LOOK(SettingCategory.LIGHTING, "rtxremix.settings.group.skyLook"),
+     CLOUDS(SettingCategory.LIGHTING, "rtxremix.settings.group.clouds"),
+     BLOCK_LIGHTS(SettingCategory.LIGHTING, "rtxremix.settings.group.blockLights"),
++    BOUNCED_LIGHT(SettingCategory.LIGHTING, "rtxremix.settings.group.bouncedLight"),
+     HELD_LIGHTS(SettingCategory.LIGHTING, "rtxremix.settings.group.heldLights"),
+     TONEMAPPING(SettingCategory.IMAGE, "rtxremix.settings.group.tonemapping"),
+     EYE_ADAPTATION(SettingCategory.IMAGE, "rtxremix.settings.group.eyeAdaptation"),
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/settings/TypedValue.java b/src/main/java/com/nvidia/rtxremix/minecraft/settings/TypedValue.java
+new file mode 100644
+index 0000000..068f07d
+--- /dev/null
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/settings/TypedValue.java
+@@ -0,0 +1,59 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.nvidia.rtxremix.minecraft.settings;
++
++import java.util.List;
++import java.util.Locale;
++import java.util.OptionalDouble;
++
++/** Reads and writes the number a player types for a slider. */
++final class TypedValue {
++
++    private TypedValue() { }
++
++    /** The settings a number can be typed for: not switches, nor sliders that step through named choices. */
++    static List<RtxSetting<?>> typable(List<RtxSetting<?>> settings) {
++        return settings.stream()
++                .filter(setting -> setting.kind() != RtxSetting.Kind.BOOL)
++                .filter(setting -> !RtxOptionFactory.CLOUD_STYLE_ID.equals(setting.id()))
++                .filter(setting -> !RtxOptionFactory.CLOCKLESS_TIME_ID.equals(setting.id()))
++                .toList();
++    }
++
++    /**
++     * The number in {@code text} brought into the range, or empty when it is not one.
++     * A comma counts as a decimal point, and a trailing × or x, as the rows show, is allowed.
++     */
++    static OptionalDouble parse(String text, double min, double max) {
++        String number = text.strip().replace(',', '.').replaceAll("\\s*[×xX]$", "");
++        if (!number.matches("[+-]?(\\d+\\.?\\d*|\\.\\d+)")) {
++            return OptionalDouble.empty();
++        }
++        return OptionalDouble.of(Math.max(min, Math.min(max, Double.parseDouble(number))));
++    }
++
++    static String text(double value) {
++        String text = String.format(Locale.ROOT, "%.3f", value);
++        return text.replaceAll("\\.?0+$", "");
++    }
++
++    /** Types {@code text} into a number setting; false, with nothing changed, when it is not a number. */
++    @SuppressWarnings("unchecked")
++    static boolean apply(RtxSetting<?> setting, String text) {
++        OptionalDouble typed = parse(text, setting.min(), setting.max());
++        if (typed.isEmpty()) {
++            return false;
++        }
++        switch (setting.kind()) {
++            case INT -> ((RtxSetting<Integer>) setting).apply(
++                    (int) Math.round(typed.getAsDouble() / setting.step()) * setting.step());
++            case FLOAT -> ((RtxSetting<Double>) setting).apply(typed.getAsDouble());
++            case BOOL -> {
++                return false;
++            }
++        }
++        return true;
++    }
++}
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/terrain/capture/BlockQuadEmitter.java b/src/main/java/com/nvidia/rtxremix/minecraft/terrain/capture/BlockQuadEmitter.java
+index b71b2da..e636d6f 100644
+--- a/src/main/java/com/nvidia/rtxremix/minecraft/terrain/capture/BlockQuadEmitter.java
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/terrain/capture/BlockQuadEmitter.java
+@@ -40,6 +40,7 @@ import net.minecraft.tags.FluidTags;
+ import net.minecraft.util.Mth;
+ import net.minecraft.util.RandomSource;
+ import net.minecraft.world.level.BlockGetter;
++import net.minecraft.world.level.EmptyBlockGetter;
+ import net.minecraft.world.level.block.Block;
+ import net.minecraft.world.level.block.Blocks;
+ import net.minecraft.world.level.block.RenderShape;
+@@ -95,8 +96,8 @@ public final class BlockQuadEmitter {
+     static final float SHARED_FACE_PUSH = 1f / 512f;
+ 
+     /**
+-     * Block units a see-through block's face against a solid block moves into its own block;
+-     * see {@link #touchesSolidBlock}. The runtime restarts a ray past a surface by four float
++     * Block units a medium's side against a solid block or another medium moves into its own
++     * block; see {@link #blockSideShift}. The runtime restarts a ray past a surface by four float
+      * steps of the largest scene coordinate, which stays under 7000 blocks ({@code SceneSpace})
+      * and so under 4 mm; 1/128 holds to 16 000 ({@code BlockQuadEmitterSharedFaceTest}).
+      */
+@@ -197,6 +198,8 @@ public final class BlockQuadEmitter {
+     private boolean currentHoldsMedium;
+     /** Added to every position staged for the current face; non-zero only on a shared side. */
+     private float facePushX, facePushY, facePushZ;
++    private final BlockShell blockShell = new BlockShell();
++    private final WaterShell waterShell = new WaterShell();
+ 
+     // Where rain reaches: the level's heightmaps and biomes.
+     /** The level the build reads, for heightmaps and biomes; null when it is unknown. */
+@@ -284,6 +287,8 @@ public final class BlockQuadEmitter {
+         // surface so sections without covered water pay no cache-reset cost.
+         waterTopCellCacheFluid = null;
+         waterColorKnownMask = 0;
++        blockShell.reset();
++        waterShell.reset();
+         blockCount = 0;
+         fluidCount = 0;
+     }
+@@ -637,7 +642,6 @@ public final class BlockQuadEmitter {
+                 }
+                 if ((sideDrawn & sideBit) == 0) {
+                     if (touchesSolidBlock(world, state, dir)) {
+-                        setFacePush(dir, -CONTACT_FACE_INSET);
+                         for (int q = 0, quadCount = culledQuads.size(); q < quadCount; q++) {
+                             BakedQuad quad = culledQuads.get(q);
+                             BakedQuad.MaterialInfo material = quad.materialInfo();
+@@ -645,7 +649,6 @@ public final class BlockQuadEmitter {
+                                 stageBakedQuad(quad, layerOverride, state, world, lx, ly, lz);
+                             }
+                         }
+-                        setFacePush(null);
+                     }
+                     continue;
+                 }
+@@ -674,6 +677,7 @@ public final class BlockQuadEmitter {
+             tempUvs[v * 2]     = UVPair.unpackU(packedUv);
+             tempUvs[v * 2 + 1] = UVPair.unpackV(packedUv);
+         }
++        closeBlockShell(world);
+ 
+         // Baked quads carry no normal; vanilla's own vertex normal comes from the
+         // face direction, which a rotated element (a cross plant) does not follow.
+@@ -883,7 +887,7 @@ public final class BlockQuadEmitter {
+                             frapiSpriteFinder != null ? frapiSpriteFinder.find(quad) : null)) {
+                 return;
+             }
+-            setFacePush(cull, -CONTACT_FACE_INSET);
++            setFacePush(null);
+         } else if (cull != null) {
+             setDrawnSidePush(frapiWorld, frapiState, cull);
+         } else {
+@@ -896,6 +900,7 @@ public final class BlockQuadEmitter {
+             tempUvs[v * 2]     = quad.u(v);
+             tempUvs[v * 2 + 1] = quad.v(v);
+         }
++        closeBlockShell(frapiWorld);
+ 
+         Vector3fc faceNormal = quad.faceNormal();
+         float nx = faceNormal.x(), ny = faceNormal.y(), nz = faceNormal.z();
+@@ -1022,6 +1027,7 @@ public final class BlockQuadEmitter {
+             setPos4(tempPositions, lx, ly + h00, lz, lx + 1, ly + h10, lz,
+                     lx + 1, ly + h11, lz + 1, lx, ly + h01, lz + 1);
+             if (isWater) {
++                closeWaterShell(world, lx, ly, lz);
+                 float u0 = waterTileCoordinate(wx, tileSize), v0 = waterTileCoordinate(wz, tileSize);
+                 float u1 = u0 + 1 / tileSize, v1 = v0 + 1 / tileSize;
+                 setUv4(tempUvs, u0, v0, u1, v0, u1, v1, u0, v1);
+@@ -1029,6 +1035,7 @@ public final class BlockQuadEmitter {
+                         null, 0, 0, 1, 1, layer, texManager);
+                 setPos4(tempPositions, lx, ly + h01, lz + 1, lx + 1, ly + h11, lz + 1,
+                         lx + 1, ly + h10, lz, lx, ly + h00, lz);
++                closeWaterShell(world, lx, ly, lz);
+                 writer.writeFluidQuad(tempPositions, tempUvs, 0, -1, 0, color,
+                         null, 0, 0, 1, 1, layer, texManager);
+             } else {
+@@ -1073,11 +1080,10 @@ public final class BlockQuadEmitter {
+         BlockState belowState = getCachedBlockState(world,
+                 fluidCheckPos.getX(), fluidCheckPos.getY(), fluidCheckPos.getZ());
+         if (!belowFluid.getType().isSame(fluidState.getType()) && !belowState.isSolidRender()) {
+-            // On glass or ice the bottom rises into the water, as the glass's top sinks into the glass.
+-            float bottom = isWater && holdsMedium(belowState) ? ly + CONTACT_FACE_INSET : ly;
+-            setPos4(tempPositions, lx, bottom, lz + 1, lx + 1, bottom, lz + 1,
+-                    lx + 1, bottom, lz, lx, bottom, lz);
++            setPos4(tempPositions, lx, ly, lz + 1, lx + 1, ly, lz + 1,
++                    lx + 1, ly, lz, lx, ly, lz);
+             if (isWater) {
++                closeWaterShell(world, lx, ly, lz);
+                 float u0 = waterTileCoordinate(wx, tileSize), v0 = waterTileCoordinate(wz, tileSize);
+                 float u1 = u0 + 1 / tileSize, v1 = v0 + 1 / tileSize;
+                 setUv4(tempUvs, u0, v1, u1, v1, u1, v0, u0, v0);
+@@ -1091,7 +1097,6 @@ public final class BlockQuadEmitter {
+         }
+ 
+         // Side faces
+-        BlockState fluidBlock = getCachedBlockState(world, fluidPos.getX(), fluidPos.getY(), fluidPos.getZ());
+         for (Direction dir : HORIZONTAL_DIRECTIONS) {
+             fluidCheckPos.set(
+                 fluidPos.getX() + dir.getStepX(),
+@@ -1130,22 +1135,8 @@ public final class BlockQuadEmitter {
+                 default -> { continue; }
+             }
+ 
+-            // Against a block short of a full cube (a dirt path) the side lies on the block's
+-            // own face, and from under water the ray restarted past the translucent side
+-            // carried on past that face too, so the block showed hollow. Moved into the
+-            // block, as see-through block faces are, the block's face is met first. Against
+-            // glass or ice the side moves into the water instead, as the glass's face moves
+-            // into the glass (see meetsMedium).
+-            if (isWater && holdsMedium(sideState)) {
+-                for (int v = 0; v < 4; v++) {
+-                    tempPositions[v * 3] -= dir.getStepX() * CONTACT_FACE_INSET;
+-                    tempPositions[v * 3 + 2] -= dir.getStepZ() * CONTACT_FACE_INSET;
+-                }
+-            } else if (meetsNeighbourFace(fluidBlock, sideState, dir)) {
+-                for (int v = 0; v < 4; v++) {
+-                    tempPositions[v * 3] += dir.getStepX() * SHARED_FACE_PUSH;
+-                    tempPositions[v * 3 + 2] += dir.getStepZ() * SHARED_FACE_PUSH;
+-                }
++            if (isWater) {
++                closeWaterShell(world, lx, ly, lz);
+             }
+ 
+             float fnx = dir.getStepX(), fny = 0, fnz = dir.getStepZ();
+@@ -1176,6 +1167,15 @@ public final class BlockQuadEmitter {
+         }
+     }
+ 
++    /**
++     * Whether a waterlogged block draws on the {@code dir} side of its own cell, where the
++     * water it holds would draw its face too: a slab, stairs or an open trapdoor.
++     */
++    static boolean drawsOnOwnFace(BlockState waterlogged, Direction dir) {
++        return waterlogged.getRenderShape() == RenderShape.MODEL
++                && !waterlogged.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).getFaceShape(dir).isEmpty();
++    }
++
+     static boolean isFluidTopCoveredByCeiling(BlockGetter world, float fluidHeight,
+                                               BlockPos neighborPos, BlockState neighborState) {
+         if (fluidHeight + WATER_HEIGHT_EPSILON < WATER_CEILING_CULL_MIN_HEIGHT
+@@ -1386,30 +1386,141 @@ public final class BlockQuadEmitter {
+         return (sharedSides & sideBit) != 0;
+     }
+ 
+-    /** Places the faces of a side vanilla draws: see {@link #meetsMedium} and {@link #meetsNeighbourFace}. */
++    /** Places the faces of a side vanilla draws; those of a medium move with its shell instead. */
+     private void setDrawnSidePush(BlockAndTintGetter world, BlockState state, Direction side) {
+-        if (meetsMedium(world, side)) {
+-            setFacePush(side, -CONTACT_FACE_INSET);
+-        } else {
+-            setFacePush(meetsNeighbourFace(world, state, side) ? side : null);
++        setFacePush(!currentHoldsMedium && meetsNeighbourFace(world, state, side) ? side : null);
++    }
++
++    // --- Where the sides of a see-through medium lie ---
++
++    /** Moves the staged quad of the current block with its medium's shell, when it holds one. */
++    private void closeBlockShell(BlockAndTintGetter world) {
++        if (!currentHoldsMedium) return;
++        int x = SectionPos.sectionRelative(mutablePos.getX());
++        int y = SectionPos.sectionRelative(mutablePos.getY());
++        int z = SectionPos.sectionRelative(mutablePos.getZ());
++        blockShell.world = world;
++        blockShell.block = blockAt(world, x, y, z).getBlock();
++        MediumShell.moveCorners(tempPositions, x, y, z, blockShell);
++    }
++
++    /** Moves the staged water quad of a cell with the water's shell. */
++    private void closeWaterShell(BlockAndTintGetter world, int x, int y, int z) {
++        waterShell.world = world;
++        MediumShell.moveCorners(tempPositions, x, y, z, waterShell);
++    }
++
++    private BlockState blockAt(BlockGetter world, int x, int y, int z) {
++        return getCachedBlockState(world, baseX + x, baseY + y, baseZ + z);
++    }
++
++    /**
++     * How far a see-through block's side moves out of its cell.
++     *
++     * <p>Vanilla culls only the face between two blocks of one kind, so two colours of glass,
++     * glass and ice, or glass and water each draw a face on the plane they share. Pushed into
++     * each other, a ray crossing them entered the far medium before it left the near one.
++     * Each moves {@link #CONTACT_FACE_INSET} into its own block instead, as one kept against
++     * a solid block does, so a ray leaves one medium before it enters the next.
++     */
++    private float blockSideShift(BlockState state, BlockState neighbour, Direction side) {
++        if (!shouldRenderFace(state, neighbour, side)) {
++            return touchesSolidBlock(state, neighbour) ? -CONTACT_FACE_INSET : 0f;
++        }
++        if (neighbour.getFluidState().is(FluidTags.WATER) || holdsMedium(neighbour)) {
++            return -CONTACT_FACE_INSET;
+         }
++        return meetsNeighbourFace(state, neighbour, side) ? SHARED_FACE_PUSH : 0f;
+     }
+ 
+     /**
+-     * Whether the current block and its neighbour on {@code side} both hold a see-through
+-     * medium, such as two colours of glass, glass and ice, or glass and water. Vanilla culls
+-     * only the face between two blocks of one kind, so each draws its face on the shared
+-     * plane. Pushed into each other ({@link #meetsNeighbourFace}), a ray crossing them entered
+-     * the far medium before it left the near one. Each face moves {@link #CONTACT_FACE_INSET}
+-     * into its own block instead, as it does against a solid block, so a ray leaves one medium
+-     * before it enters the next.
++     * How far the side of the water in {@code state}'s cell moves out of it.
++     *
++     * <p>Against glass or ice it moves into the water, as the glass's side moves into the
++     * glass. So does the side of the water in a waterlogged block whose own face lies there:
++     * the two on one plane showed as dots. Against a block short of a full cube (a dirt path)
++     * it lies on that block's face, and from under water the ray restarted past it carried on
++     * past the block's face too, so the block showed hollow; moved into the block, the
++     * block's face is met first.
+      */
+-    private boolean meetsMedium(BlockAndTintGetter world, Direction side) {
+-        if (!currentHoldsMedium) {
+-            return false;
++    private float waterSideShift(BlockState state, BlockState neighbour, Direction side) {
++        if (side == Direction.UP || neighbour.isSolidRender()
++                || neighbour.getFluidState().is(FluidTags.WATER)) {
++            return 0f;
++        }
++        if (holdsMedium(neighbour) || drawsOnOwnFace(state, side)) {
++            return -CONTACT_FACE_INSET;
++        }
++        return side != Direction.DOWN && meetsNeighbourFace(state, neighbour, side) ? SHARED_FACE_PUSH : 0f;
++    }
++
++    /**
++     * The cells a shell reads: this section's and one block around it. The shift of a cell's
++     * sides follows from the blocks alone, so each cell is worked out once per section.
++     */
++    private abstract class ShellCells implements MediumShell.Cells {
++        private static final int WIDTH = SECTION_SIZE + 2;
++        private static final int KNOWN = 1 << 12;
++        /** Per cell two bits a side: 0 stays, 1 moves in, 2 moves out. */
++        private final short[] shifts = new short[WIDTH * WIDTH * WIDTH];
++        private boolean used;
++        BlockAndTintGetter world;
++
++        abstract float shiftOf(BlockState state, BlockState neighbour, Direction side);
++
++        void reset() {
++            world = null;
++            if (used) Arrays.fill(shifts, (short) 0);
++            used = false;
++        }
++
++        @Override
++        public float sideShift(int x, int y, int z, Direction side) {
++            int index = ((y + 1) * WIDTH + z + 1) * WIDTH + x + 1;
++            int packed = shifts[index];
++            if (packed == 0) {
++                packed = KNOWN;
++                BlockState state = blockAt(world, x, y, z);
++                for (Direction dir : CULLED_DIRECTIONS) {
++                    float shift = shiftOf(state,
++                            blockAt(world, x + dir.getStepX(), y + dir.getStepY(), z + dir.getStepZ()), dir);
++                    packed |= (shift < 0f ? 1 : shift > 0f ? 2 : 0) << dir.ordinal() * 2;
++                }
++                shifts[index] = (short) packed;
++                used = true;
++            }
++            return switch (packed >> side.ordinal() * 2 & 3) {
++                case 1 -> -CONTACT_FACE_INSET;
++                case 2 -> SHARED_FACE_PUSH;
++                default -> 0f;
++            };
++        }
++    }
++
++    private final class BlockShell extends ShellCells {
++        Block block;
++
++        @Override
++        public boolean holds(int x, int y, int z) {
++            return blockAt(world, x, y, z).is(block);
++        }
++
++        @Override
++        float shiftOf(BlockState state, BlockState neighbour, Direction side) {
++            return blockSideShift(state, neighbour, side);
++        }
++    }
++
++    private final class WaterShell extends ShellCells {
++        @Override
++        public boolean holds(int x, int y, int z) {
++            return getCachedFluidState(world, baseX + x, baseY + y, baseZ + z).is(FluidTags.WATER);
++        }
++
++        @Override
++        float shiftOf(BlockState state, BlockState neighbour, Direction side) {
++            return waterSideShift(state, neighbour, side);
+         }
+-        BlockState neighbour = neighbourState(world, side);
+-        return neighbour.getFluidState().is(FluidTags.WATER) || holdsMedium(neighbour);
+     }
+ 
+     /**
+@@ -1445,8 +1556,8 @@ public final class BlockQuadEmitter {
+      * solid block, which vanilla culls it for. A path tracer needs that face: without it
+      * glass, ice, slime or honey on stone is an open shell, and a ray that enters has no
+      * surface to leave through, so the block looks half clear and does not tint what it
+-     * rests on. Only the quads that {@link #closesMedium} are kept, moved
+-     * {@link #CONTACT_FACE_INSET} into the block so they never share the stone's plane.
++     * rests on. Only the quads that {@link #closesMedium} are kept, and {@link #blockSideShift}
++     * moves them into the block so they never share the stone's plane.
+      */
+     private boolean touchesSolidBlock(BlockAndTintGetter world, BlockState state, Direction side) {
+         return touchesSolidBlock(state, neighbourState(world, side));
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/terrain/capture/MediumShell.java b/src/main/java/com/nvidia/rtxremix/minecraft/terrain/capture/MediumShell.java
+new file mode 100644
+index 0000000..a934c77
+--- /dev/null
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/terrain/capture/MediumShell.java
+@@ -0,0 +1,79 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.nvidia.rtxremix.minecraft.terrain.capture;
++
++import net.minecraft.core.Direction;
++
++/**
++ * Keeps the surface around a see-through medium (glass, ice, water) closed when some of its
++ * sides are moved off the block grid.
++ *
++ * <p>The runtime tracks a medium with one flag that every translucent surface a ray crosses
++ * flips. A side moved on its own leaves the faces around it reaching past it, and a ray that
++ * enters through that strip meets no surface to leave through: the flag stays flipped and the
++ * strip shows sky. So a side is never moved by itself. The corner it ends in moves, for every
++ * face of the medium that uses the corner, in every block around it.
++ */
++final class MediumShell {
++
++    private static final float ON_GRID = 1e-4f;
++
++    /** The blocks around the one being drawn, by section-local position. */
++    interface Cells {
++        /** Whether the cell holds the medium being drawn. */
++        boolean holds(int x, int y, int z);
++
++        /** How far the medium's side moves out of the cell; negative moves it in. */
++        float sideShift(int x, int y, int z, Direction side);
++    }
++
++    private MediumShell() {}
++
++    /** Moves the four corners of a quad of cell {@code (x, y, z)}, in section-local positions. */
++    static void moveCorners(float[] positions, int x, int y, int z, Cells cells) {
++        for (int v = 0; v < 4; v++) {
++            int i = v * 3;
++            int sideX = gridSide(positions[i] - x);
++            int sideY = gridSide(positions[i + 1] - y);
++            int sideZ = gridSide(positions[i + 2] - z);
++            float moveX = 0f, moveY = 0f, moveZ = 0f;
++            for (int cell = 0; cell < 8; cell++) {
++                boolean acrossX = (cell & 1) != 0, acrossY = (cell & 2) != 0, acrossZ = (cell & 4) != 0;
++                if (acrossX && sideX == 0 || acrossY && sideY == 0 || acrossZ && sideZ == 0) continue;
++                int cx = acrossX ? x + sideX : x;
++                int cy = acrossY ? y + sideY : y;
++                int cz = acrossZ ? z + sideZ : z;
++                if (!cells.holds(cx, cy, cz)) continue;
++                // The corner lies on the cell's far side from here, or on its near side when across.
++                if (sideX != 0) {
++                    int out = acrossX ? -sideX : sideX;
++                    moveX = stronger(moveX, out * cells.sideShift(cx, cy, cz, out > 0 ? Direction.EAST : Direction.WEST));
++                }
++                if (sideY != 0) {
++                    int out = acrossY ? -sideY : sideY;
++                    moveY = stronger(moveY, out * cells.sideShift(cx, cy, cz, out > 0 ? Direction.UP : Direction.DOWN));
++                }
++                if (sideZ != 0) {
++                    int out = acrossZ ? -sideZ : sideZ;
++                    moveZ = stronger(moveZ, out * cells.sideShift(cx, cy, cz, out > 0 ? Direction.SOUTH : Direction.NORTH));
++                }
++            }
++            positions[i] += moveX;
++            positions[i + 1] += moveY;
++            positions[i + 2] += moveZ;
++        }
++    }
++
++    /** Which side of its cell a coordinate lies on: -1, 1, or 0 for inside. */
++    private static int gridSide(float offset) {
++        return Math.abs(offset) < ON_GRID ? -1 : Math.abs(offset - 1f) < ON_GRID ? 1 : 0;
++    }
++
++    /** The larger of two moves; between equal opposite ones the positive, so every cell picks the same. */
++    private static float stronger(float a, float b) {
++        float difference = Math.abs(a) - Math.abs(b);
++        return difference > 0f || difference == 0f && a >= b ? a : b;
++    }
++}
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/texture/BlockTextureManager.java b/src/main/java/com/nvidia/rtxremix/minecraft/texture/BlockTextureManager.java
+index 0ee858b..9a0f9e2 100644
+--- a/src/main/java/com/nvidia/rtxremix/minecraft/texture/BlockTextureManager.java
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/texture/BlockTextureManager.java
+@@ -65,7 +65,7 @@ public class BlockTextureManager {
+     private static final Logger LOGGER = LoggerFactory.getLogger(BlockTextureManager.class);
+     public static final Identifier BLOCK_ATLAS_ID = Identifier.fromNamespaceAndPath("minecraft", "textures/atlas/blocks.png");
+     /** A cutout texel is drawn when its alpha is greater than this. */
+-    private static final int CUTOUT_ALPHA_REFERENCE = 128;
++    static final int CUTOUT_ALPHA_REFERENCE = 128;
+     /** Blend state for draw calls using the atlas cutout material, which sets useDrawCallAlphaState=true. */
+     public static final InstanceInfoBlendEXT ATLAS_CUTOUT_BLEND =
+             InstanceInfoBlendEXT.textureTimesVertexColorAlphaTest(CUTOUT_ALPHA_REFERENCE);
+@@ -587,7 +587,7 @@ public class BlockTextureManager {
+                         ? glowTexels(se, labGlow ? sI : null, builtinGlow, BuiltinEmission.gain(se.id)) : null;
+                 if (nI != null) {
+                     LabPBRConverter.blitNormal(normalAtlas, atlasW, nI, se.pixX, se.pixY, se.pixW, se.pixH);
+-                    LabPBRConverter.blitHeight(heightAtlas, atlasW, nI, se.pixX, se.pixY, se.pixW, se.pixH);
++                    LabPBRConverter.blitHeight(heightAtlas, atlasW, albedoRGBA, nI, se.pixX, se.pixY, se.pixW, se.pixH);
+                     LabPBRConverter.applyAO(albedoRGBA, atlasW, nI, se.pixX, se.pixY, se.pixW, se.pixH);
+                     LabPBRConverter.applyAO(sssAlbedoAtlas, atlasW, nI, se.pixX, se.pixY, se.pixW, se.pixH);
+                     hasAnyNormal = true;
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/texture/LabPBRConverter.java b/src/main/java/com/nvidia/rtxremix/minecraft/texture/LabPBRConverter.java
+index 4587e03..a542e67 100644
+--- a/src/main/java/com/nvidia/rtxremix/minecraft/texture/LabPBRConverter.java
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/texture/LabPBRConverter.java
+@@ -77,10 +77,25 @@ public final class LabPBRConverter {
+     }
+ 
+     /** Blits a single R8 channel from _n alpha (height). */
+-    public static void blitHeight(byte[] dst, int atlasW, NativeImage n, int ox, int oy, int w, int h) {
++    public static void blitHeight(byte[] dst, int atlasW, byte[] albedoRGBA, NativeImage n,
++                                  int ox, int oy, int w, int h) {
++        // A sprite with holes keeps the surface level (255) the caller fills in. The runtime
++        // tests the texel a ray hits for a hole but takes its colour where the relief moves the
++        // ray, and a pack marks the holes as deepest: seen from low down a flame drew its holes
++        // as black squares and the sprites beside it in the atlas as white bars.
++        if (hasHoles(albedoRGBA, atlasW, ox, oy, w, h)) return;
+         blitR8(dst, atlasW, n, ox, oy, w, h, 24); // alpha shift
+     }
+ 
++    /** Whether the alpha test cuts any texel out of a sprite. */
++    static boolean hasHoles(byte[] albedoRGBA, int atlasW, int ox, int oy, int w, int h) {
++        for (int y = 0; y < h; y++)
++            for (int x = 0; x < w; x++)
++                if ((albedoRGBA[((oy + y) * atlasW + ox + x) * 4 + 3] & 0xFF)
++                        <= BlockTextureManager.CUTOUT_ALPHA_REFERENCE) return true;
++        return false;
++    }
++
+     /** Blits roughness R8 from _s red channel (perceptual smoothness -> linear roughness). */
+     public static void blitRoughness(byte[] dst, int atlasW, NativeImage s, int ox, int oy, int w, int h) {
+         for (int y = 0; y < h; y++)
+diff --git a/src/main/java/com/nvidia/rtxremix/minecraft/texture/ParticleAtlasManager.java b/src/main/java/com/nvidia/rtxremix/minecraft/texture/ParticleAtlasManager.java
+index a30452b..9120ef2 100644
+--- a/src/main/java/com/nvidia/rtxremix/minecraft/texture/ParticleAtlasManager.java
++++ b/src/main/java/com/nvidia/rtxremix/minecraft/texture/ParticleAtlasManager.java
+@@ -168,7 +168,7 @@ public class ParticleAtlasManager {
+             try {
+                 if (nImg != null) {
+                     LabPBRConverter.blitNormal(normalAtlas, atlasW, nImg, pixX, pixY, pixW, pixH);
+-                    LabPBRConverter.blitHeight(heightAtlas, atlasW, nImg, pixX, pixY, pixW, pixH);
++                    LabPBRConverter.blitHeight(heightAtlas, atlasW, albedoRGBA, nImg, pixX, pixY, pixW, pixH);
+                     LabPBRConverter.applyAO(albedoRGBA, atlasW, nImg, pixX, pixY, pixW, pixH);
+                     hasAnyNormal = true;
+                     hasAnyHeight = true;
+diff --git a/src/main/resources/assets/rtx-remix-renderer/lang/en_us.json b/src/main/resources/assets/rtx-remix-renderer/lang/en_us.json
+index ee13c46..d5d6c49 100644
+--- a/src/main/resources/assets/rtx-remix-renderer/lang/en_us.json
++++ b/src/main/resources/assets/rtx-remix-renderer/lang/en_us.json
+@@ -48,6 +48,14 @@
+   "rtxremix.settings.resetAll.tip": "Restore every RTX Remix setting to its default value. Restart afterward to return post-processing controls to gameplay profiles.",
+   "rtxremix.settings.resetAll.confirm.title": "Reset All RTX Remix Settings?",
+   "rtxremix.settings.resetAll.confirm.message": "This resets every RTX Remix setting. Restart afterward to return post-processing controls to gameplay profiles. Continue?",
++  "rtxremix.settings.type": "Type Values",
++  "rtxremix.settings.type.tip": "Type exact numbers for the sliders on this page.",
++  "rtxremix.settings.type.title": "Type Values: %s",
++  "rtxremix.settings.type.all": "Set All To",
++  "rtxremix.settings.type.all.tip": "Fills every box below with this number.",
++  "rtxremix.settings.type.range": "From %s to %s.",
++  "rtxremix.setting.light.bounceFrames": "Bounce Frames",
++  "rtxremix.setting.light.bounceFrames.tip": "How many frames bounced light is averaged over. Lower settles sooner where shaded places keep changing brightness; higher is smoother. Too low may shimmer.",
+   "rtxremix.settings.tooltip.default": "Default: %s",
+   "rtxremix.settings.tooltip.overridden": "(overridden)",
+   "rtxremix.settings.value.auto": "Auto",
+@@ -75,6 +83,7 @@
+   "rtxremix.settings.group.skyLook": "Sky Appearance",
+   "rtxremix.settings.group.clouds": "Clouds",
+   "rtxremix.settings.group.blockLights": "Block Lights",
++  "rtxremix.settings.group.bouncedLight": "Bounced Light",
+   "rtxremix.settings.group.heldLights": "Held Lights",
+   "rtxremix.settings.group.tonemapping": "Tonemapping",
+   "rtxremix.settings.group.eyeAdaptation": "Eye Adaptation",
+@@ -215,6 +224,8 @@
+   "rtxremix.setting.post.shadows.tip": "Controls how bright shaded areas appear. Raise it to reveal more detail in shadows. Changing it manually overrides gameplay profiles for this option.",
+   "rtxremix.setting.post.highlights": "Highlights Level",
+   "rtxremix.setting.post.highlights.tip": "Controls sunlight, emissive blocks, and other very bright areas. Raise it to darken intense highlights and preserve more detail. Changing it manually overrides gameplay profiles for this option.",
++  "rtxremix.setting.post.eyeAdaptation": "Auto Brightness",
++  "rtxremix.setting.post.eyeAdaptation.tip": "Brightens the image in dark places and darkens it in bright ones, as an eye adjusts. Off keeps one brightness wherever you look; set it with Exposure. Bright days may then need a lower Exposure and caves a higher one.",
+   "rtxremix.setting.post.lowLightAdaptation": "Low Light Adaptation",
+   "rtxremix.setting.post.lowLightAdaptation.tip": "Helps you see in dark places. Lower values reveal more detail, but can make illuminated areas look pale or washed out. Changing it manually overrides gameplay profiles for this option.",
+   "rtxremix.setting.post.highLightAdaptation": "High Light Adaptation",
+diff --git a/src/main/resources/assets/rtx-remix-renderer/lang/ja_jp.json b/src/main/resources/assets/rtx-remix-renderer/lang/ja_jp.json
+index 79c328e..59819d0 100644
+--- a/src/main/resources/assets/rtx-remix-renderer/lang/ja_jp.json
++++ b/src/main/resources/assets/rtx-remix-renderer/lang/ja_jp.json
+@@ -48,6 +48,14 @@
+   "rtxremix.settings.resetAll.tip": "RTX Remix の設定をすべて初期値に戻します。ポストプロセスの設定をゲームプレイのプロファイルに戻すには、そのあと再起動してください。",
+   "rtxremix.settings.resetAll.confirm.title": "RTX Remix の設定をすべて初期化しますか？",
+   "rtxremix.settings.resetAll.confirm.message": "RTX Remix の設定をすべて初期値に戻します。ポストプロセスの設定をゲームプレイのプロファイルに戻すには、そのあと再起動してください。続けますか？",
++  "rtxremix.settings.type": "数値を入力",
++  "rtxremix.settings.type.tip": "このページのスライダーの値を数字で入力します。",
++  "rtxremix.settings.type.title": "数値を入力: %s",
++  "rtxremix.settings.type.all": "すべてに設定",
++  "rtxremix.settings.type.all.tip": "下のすべての欄にこの数値を入れます。",
++  "rtxremix.settings.type.range": "%s ～ %s",
++  "rtxremix.setting.light.bounceFrames": "間接光の蓄積",
++  "rtxremix.setting.light.bounceFrames.tip": "間接光を平均するフレーム数です。暗い場所の明るさが変わり続けるときは、下げると早く落ち着きます。上げるとなめらかになり、下げすぎるとちらつくことがあります。",
+   "rtxremix.settings.tooltip.default": "初期値: %s",
+   "rtxremix.settings.tooltip.overridden": "(上書き中)",
+   "rtxremix.settings.value.auto": "自動",
+@@ -75,6 +83,7 @@
+   "rtxremix.settings.group.skyLook": "空の見た目",
+   "rtxremix.settings.group.clouds": "雲",
+   "rtxremix.settings.group.blockLights": "ブロックの光",
++  "rtxremix.settings.group.bouncedLight": "間接光",
+   "rtxremix.settings.group.heldLights": "手に持つ光",
+   "rtxremix.settings.group.tonemapping": "トーンマッピング",
+   "rtxremix.settings.group.eyeAdaptation": "明るさへの順応",
+@@ -215,6 +224,8 @@
+   "rtxremix.setting.post.shadows.tip": "影になった部分の明るさを調整します。上げると影の中の細部が見えやすくなります。手動で変えると、この項目はゲームプレイのプロファイルより優先されます。",
+   "rtxremix.setting.post.highlights": "ハイライトの明るさ",
+   "rtxremix.setting.post.highlights.tip": "日光や光るブロックなど、とても明るい部分を調整します。上げると強いハイライトが暗くなり、細部が残ります。手動で変えると、この項目はゲームプレイのプロファイルより優先されます。",
++  "rtxremix.setting.post.eyeAdaptation": "自動明るさ調整",
++  "rtxremix.setting.post.eyeAdaptation.tip": "目が慣れるように、暗い場所では画面を明るく、明るい場所では暗くします。オフにすると、どこを見ても同じ明るさになり、「露出」で調整します。晴れた昼は露出を下げ、洞窟では上げる必要があるかもしれません。",
+   "rtxremix.setting.post.lowLightAdaptation": "暗さへの順応",
+   "rtxremix.setting.post.lowLightAdaptation.tip": "暗い場所を見やすくします。小さくすると細部が見えやすくなりますが、明るい部分が白っぽく色あせて見えることがあります。手動で変えると、この項目はゲームプレイのプロファイルより優先されます。",
+   "rtxremix.setting.post.highLightAdaptation": "明るさへの順応",
+diff --git a/src/main/resources/rtx-remix-renderer.mixins.json b/src/main/resources/rtx-remix-renderer.mixins.json
+index f273754..e3232f8 100644
+--- a/src/main/resources/rtx-remix-renderer.mixins.json
++++ b/src/main/resources/rtx-remix-renderer.mixins.json
+@@ -75,6 +75,7 @@
+         "RenderTypeFeatureRendererMixin",
+         "SectionBuilderMixin",
+         "SectionCopyMixin",
++        "ShulkerModelMixin",
+         "SpriteAtlasAccessor",
+         "SpriteAtlasTextureMixin",
+         "SpriteBillboardParticleAccessor",
+diff --git a/src/test/java/com/nvidia/rtxremix/minecraft/entity/ShulkerLidTest.java b/src/test/java/com/nvidia/rtxremix/minecraft/entity/ShulkerLidTest.java
+new file mode 100644
+index 0000000..83b0704
+--- /dev/null
++++ b/src/test/java/com/nvidia/rtxremix/minecraft/entity/ShulkerLidTest.java
+@@ -0,0 +1,45 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.nvidia.rtxremix.minecraft.entity;
++
++import net.minecraft.client.model.geom.ModelPart;
++import net.minecraft.client.model.geom.builders.CubeListBuilder;
++import net.minecraft.client.model.geom.builders.LayerDefinition;
++import net.minecraft.client.model.geom.builders.MeshDefinition;
++import net.minecraft.client.model.geom.PartPose;
++import org.junit.jupiter.api.Test;
++import org.joml.Vector3fc;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class ShulkerLidTest {
++
++    @Test
++    void theLidsSidesClearTheRayRestartAndItsTopStays() {
++        MeshDefinition mesh = new MeshDefinition();
++        mesh.getRoot().addOrReplaceChild("lid", CubeListBuilder.create().texOffs(0, 0)
++                .addBox(-8f, -16f, -8f, 16f, 12f, 16f, ShulkerLid.GAP), PartPose.ZERO);
++        ModelPart lid = LayerDefinition.create(mesh, 64, 64).bakeRoot().getChild("lid");
++        float[] low = {99f, 99f, 99f}, high = {-99f, -99f, -99f};
++        lid.visit(new com.mojang.blaze3d.vertex.PoseStack(), (pose, path, index, cube) -> {
++            for (ModelPart.Polygon side : cube.polygons) {
++                for (ModelPart.Vertex vertex : side.vertices()) {
++                    float[] at = {vertex.x(), vertex.y(), vertex.z()};
++                    for (int axis = 0; axis < 3; axis++) {
++                        low[axis] = Math.min(low[axis], at[axis]);
++                        high[axis] = Math.max(high[axis], at[axis]);
++                    }
++                }
++            }
++        });
++        for (int axis = 0; axis < 3; axis += 2) {
++            assertTrue((high[axis] - 8f) / 16f > 0.004f && (-8f - low[axis]) / 16f > 0.004f,
++                    "a ray restarts up to 4 mm past the lid");
++        }
++        assertEquals(-16f, low[1]);
++        assertEquals(-4f, high[1]);
++    }
++}
+diff --git a/src/test/java/com/nvidia/rtxremix/minecraft/mixin/FramePresentationBoundaryTest.java b/src/test/java/com/nvidia/rtxremix/minecraft/mixin/FramePresentationBoundaryTest.java
+new file mode 100644
+index 0000000..b93e832
+--- /dev/null
++++ b/src/test/java/com/nvidia/rtxremix/minecraft/mixin/FramePresentationBoundaryTest.java
+@@ -0,0 +1,27 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.nvidia.rtxremix.minecraft.mixin;
++
++import org.junit.jupiter.api.Test;
++
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++/** Remix starts a new image only after a present, so no rendered frame may go unpresented. */
++class FramePresentationBoundaryTest {
++    @Test
++    void everyRenderedFrameIsEndedBeforeTheNextOneIsExtracted() throws IOException {
++        String mixin = Files.readString(Path.of(
++                "src/main/java/com/nvidia/rtxremix/minecraft/mixin/GameRendererMixin.java"))
++                .replaceAll("\\s+", " ");
++        int frameStart = mixin.indexOf("@Inject(method = \"extract\", at = @At(\"HEAD\"))");
++        int finish = mixin.indexOf("renderer.finishUnpresentedFrame();");
++        int nextFrame = mixin.indexOf("RtxRemixMod.advanceSceneOrigin();");
++        assertTrue(frameStart >= 0 && frameStart < finish && finish < nextFrame);
++    }
++}
+diff --git a/src/test/java/com/nvidia/rtxremix/minecraft/settings/IndirectLightSettingsTest.java b/src/test/java/com/nvidia/rtxremix/minecraft/settings/IndirectLightSettingsTest.java
+new file mode 100644
+index 0000000..36ff970
+--- /dev/null
++++ b/src/test/java/com/nvidia/rtxremix/minecraft/settings/IndirectLightSettingsTest.java
+@@ -0,0 +1,34 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.nvidia.rtxremix.minecraft.settings;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++
++class IndirectLightSettingsTest {
++
++    @Test
++    void leavesTheRuntimeAloneUntilChanged() {
++        List<String> writes = new ArrayList<>();
++        IndirectLightSettings settings = new IndirectLightSettings((name, value) -> writes.add(name + "=" + value));
++        settings.setFrames(IndirectLightSettings.DEFAULT_FRAMES);
++        assertEquals(List.of(), writes);
++        settings.setFrames(100);
++        assertEquals(List.of(IndirectLightSettings.FRAMES_KEY + "=100"), writes);
++    }
++
++    @Test
++    void theDefaultIsWhatTheShippedConfSets() throws IOException {
++        assertTrue(Files.readAllLines(Path.of("packaging/rtx.conf")).contains(
++                IndirectLightSettings.FRAMES_KEY + " = " + IndirectLightSettings.DEFAULT_FRAMES));
++    }
++}
+diff --git a/src/test/java/com/nvidia/rtxremix/minecraft/settings/PostProcessingSettingsTest.java b/src/test/java/com/nvidia/rtxremix/minecraft/settings/PostProcessingSettingsTest.java
+index f06b1ec..1f34997 100644
+--- a/src/test/java/com/nvidia/rtxremix/minecraft/settings/PostProcessingSettingsTest.java
++++ b/src/test/java/com/nvidia/rtxremix/minecraft/settings/PostProcessingSettingsTest.java
+@@ -49,6 +49,27 @@ class PostProcessingSettingsTest {
+         assertFalse(baseline.containsKey("rtx.userBrightness.userBrightness"));
+     }
+ 
++    @Test
++    void withoutEyeAdaptationTheExposureCarriesTheMiddleOfItsRange() {
++        Map<String, String> values = new HashMap<>();
++        PostProcessingSettings settings = new PostProcessingSettings(values::put);
++
++        settings.setEyeAdaptation(true);
++        assertTrue(values.isEmpty(), "on is the default and leaves gameplay profiles in charge");
++
++        settings.setEyeAdaptation(false);
++        settings.setExposure(0.5f);
++        assertEquals("false", values.get("rtx.autoExposure.enabled"));
++        assertEquals(0.5f, settings.getExposure(), "the slider keeps its own value");
++        assertEquals(0.5f * PostProcessingSettings.FIXED_EXPOSURE_GAIN,
++                Float.parseFloat(values.get("rtx.localtonemap.exposure")));
++        assertEquals(2.48f, PostProcessingSettings.FIXED_EXPOSURE_GAIN, 0.01f);
++
++        settings.setEyeAdaptation(true);
++        assertEquals("true", values.get("rtx.autoExposure.enabled"));
++        assertEquals("0.5", values.get("rtx.localtonemap.exposure"));
++    }
++
+     @Test
+     void controlsExposeNativeValues() {
+         Map<String, String> values = new HashMap<>();
+diff --git a/src/test/java/com/nvidia/rtxremix/minecraft/settings/RtxSettingsTest.java b/src/test/java/com/nvidia/rtxremix/minecraft/settings/RtxSettingsTest.java
+index 8d6a9fc..4afdabd 100644
+--- a/src/test/java/com/nvidia/rtxremix/minecraft/settings/RtxSettingsTest.java
++++ b/src/test/java/com/nvidia/rtxremix/minecraft/settings/RtxSettingsTest.java
+@@ -103,7 +103,8 @@ class RtxSettingsTest {
+     @Test
+     void lightingScreenResetDoesNotIncludeItsBlockLightsSubscreen() {
+         assertEquals(
+-                List.of(SettingGroup.SKY, SettingGroup.SKY_LOOK, SettingGroup.CLOUDS, SettingGroup.HELD_LIGHTS),
++                List.of(SettingGroup.SKY, SettingGroup.SKY_LOOK, SettingGroup.CLOUDS,
++                        SettingGroup.BOUNCED_LIGHT, SettingGroup.HELD_LIGHTS),
+                 RtxSettingsCategoryScreen.resettableGroups(SettingCategory.LIGHTING));
+     }
+ }
+diff --git a/src/test/java/com/nvidia/rtxremix/minecraft/settings/SettingsRowWidthTest.java b/src/test/java/com/nvidia/rtxremix/minecraft/settings/SettingsRowWidthTest.java
+index 657d129..501cb0a 100644
+--- a/src/test/java/com/nvidia/rtxremix/minecraft/settings/SettingsRowWidthTest.java
++++ b/src/test/java/com/nvidia/rtxremix/minecraft/settings/SettingsRowWidthTest.java
+@@ -50,6 +50,7 @@ class SettingsRowWidthTest {
+     /** Plain buttons on the settings screens and the width each is built with. */
+     private static final Map<String, Integer> BUTTON_WIDTHS = Map.of(
+             "rtxremix.settings.reset", FOOTER_BUTTON_WIDTH,
++            "rtxremix.settings.type", FOOTER_BUTTON_WIDTH,
+             "rtxremix.settings.resetAll", FOOTER_BUTTON_WIDTH,
+             "rtxremix.settings.configure", OPTION_WIDGET_WIDTH,
+             "rtxremix.settings.openRemixMenu", OPTION_WIDGET_WIDTH);
+@@ -118,6 +119,7 @@ class SettingsRowWidthTest {
+             entry("rtxremix.setting.sky.dayAmbient", "5.00"),
+             entry("rtxremix.setting.sky.nightAmbient", "10.00"),
+             entry("rtxremix.setting.heldLights.underwaterFlames", "OFF"),
++            entry("rtxremix.setting.light.bounceFrames", "1000"),
+             entry("rtxremix.setting.materials.terrainEmission", "50.00×"),
+             entry("rtxremix.setting.materials.glassDepth", "4.00"),
+             entry("rtxremix.setting.materials.smoothReliefMaps", "OFF"),
+@@ -131,6 +133,7 @@ class SettingsRowWidthTest {
+             entry("rtxremix.setting.post.exposure", "2.00"),
+             entry("rtxremix.setting.post.shadows", "-5.00"),
+             entry("rtxremix.setting.post.highlights", "10.00"),
++            entry("rtxremix.setting.post.eyeAdaptation", "OFF"),
+             entry("rtxremix.setting.post.lowLightAdaptation", "-5.00"),
+             entry("rtxremix.setting.post.highLightAdaptation", "10.00"),
+             entry("rtxremix.setting.lens.depthOfField", "5.00"),
+diff --git a/src/test/java/com/nvidia/rtxremix/minecraft/settings/TypedValueTest.java b/src/test/java/com/nvidia/rtxremix/minecraft/settings/TypedValueTest.java
+new file mode 100644
+index 0000000..d76f3b5
+--- /dev/null
++++ b/src/test/java/com/nvidia/rtxremix/minecraft/settings/TypedValueTest.java
+@@ -0,0 +1,66 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.nvidia.rtxremix.minecraft.settings;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import java.util.List;
++import java.util.OptionalDouble;
++import org.junit.jupiter.api.Test;
++
++class TypedValueTest {
++
++    @Test
++    void readsNumbersAsPlayersTypeThem() {
++        for (String text : new String[]{"0.67", " 0,67 ", "0.67×", "0.67 x", ".67", "+0.67"}) {
++            assertEquals(OptionalDouble.of(0.67), TypedValue.parse(text, 0, 50), text);
++        }
++    }
++
++    @Test
++    void bringsNumbersIntoTheRange() {
++        assertEquals(OptionalDouble.of(50), TypedValue.parse("999", 0, 50));
++        assertEquals(OptionalDouble.of(0), TypedValue.parse("-3", 0, 50));
++    }
++
++    @Test
++    void refusesWhatIsNotANumber() {
++        for (String text : new String[]{"", " ", "abc", "1.2.3", "-", ".", "NaN", "1e5"}) {
++            assertTrue(TypedValue.parse(text, 0, 50).isEmpty(), text);
++        }
++    }
++
++    @Test
++    void showsNumbersWithoutTrailingZeros() {
++        assertEquals("0.67", TypedValue.text(0.67));
++        assertEquals("100", TypedValue.text(100));
++        assertEquals("0", TypedValue.text(0));
++        assertEquals("0.176", TypedValue.text(0.17605633));
++    }
++
++    @Test
++    void appliesTheTypedNumberAndKeepsTheOldOneOtherwise() {
++        double[] live = {1.0};
++        RtxSetting<Double> setting = RtxSetting.ofFloat("t.float", SettingGroup.BLOCK_LIGHTS, "label", "tip",
++                0.0, 50.0, 1.0, () -> live[0], value -> live[0] = value);
++        assertTrue(TypedValue.apply(setting, "0.67"));
++        assertEquals(0.67, live[0], 1.0e-6);
++        assertFalse(TypedValue.apply(setting, "bright"));
++        assertEquals(0.67, live[0], 1.0e-6);
++    }
++
++    @Test
++    void offersNumbersOnly() {
++        RtxSetting<Boolean> toggle = RtxSetting.ofBool("t.bool", SettingGroup.BLOCK_LIGHTS, "label", "tip",
++                false, () -> false, value -> { });
++        RtxSetting<Integer> style = RtxSetting.ofInt(RtxOptionFactory.CLOUD_STYLE_ID, SettingGroup.BLOCK_LIGHTS,
++                "label", "tip", 0, 3, 0, () -> 0, value -> { });
++        RtxSetting<Integer> number = RtxSetting.ofInt("t.int", SettingGroup.BLOCK_LIGHTS, "label", "tip",
++                0, 10, 5, () -> 5, value -> { });
++        assertEquals(List.of(number), TypedValue.typable(List.of(toggle, style, number)));
++    }
++}
+diff --git a/src/test/java/com/nvidia/rtxremix/minecraft/terrain/capture/BlockQuadEmitterSharedFaceTest.java b/src/test/java/com/nvidia/rtxremix/minecraft/terrain/capture/BlockQuadEmitterSharedFaceTest.java
+index b22e555..66a0f61 100644
+--- a/src/test/java/com/nvidia/rtxremix/minecraft/terrain/capture/BlockQuadEmitterSharedFaceTest.java
++++ b/src/test/java/com/nvidia/rtxremix/minecraft/terrain/capture/BlockQuadEmitterSharedFaceTest.java
+@@ -54,6 +54,19 @@ class BlockQuadEmitterSharedFaceTest {
+                 Blocks.WATER.defaultBlockState(), Blocks.DIRT_PATH.defaultBlockState(), Direction.EAST));
+     }
+ 
++    @Test
++    void waterStaysBehindTheFacesOfTheBlockItFills() {
++        // A waterlogged slab or stair draws on its cell's side, where its water would too.
++        assertTrue(BlockQuadEmitter.drawsOnOwnFace(BOTTOM_SLAB, Direction.NORTH));
++        assertTrue(BlockQuadEmitter.drawsOnOwnFace(BOTTOM_SLAB, Direction.DOWN));
++        assertTrue(BlockQuadEmitter.drawsOnOwnFace(
++                Blocks.PRISMARINE_STAIRS.defaultBlockState(), Direction.SOUTH));
++        // Open water, an invisible barrier and a lone fence post draw nothing there.
++        assertFalse(BlockQuadEmitter.drawsOnOwnFace(Blocks.WATER.defaultBlockState(), Direction.NORTH));
++        assertFalse(BlockQuadEmitter.drawsOnOwnFace(Blocks.BARRIER.defaultBlockState(), Direction.NORTH));
++        assertFalse(BlockQuadEmitter.drawsOnOwnFace(Blocks.OAK_FENCE.defaultBlockState(), Direction.NORTH));
++    }
++
+     @Test
+     void touchingCutoutLeavesMeetEachOther() {
+         assertTrue(BlockQuadEmitter.meetsNeighbourFace(LEAVES, LEAVES, Direction.UP));
+diff --git a/src/test/java/com/nvidia/rtxremix/minecraft/terrain/capture/MediumShellTest.java b/src/test/java/com/nvidia/rtxremix/minecraft/terrain/capture/MediumShellTest.java
+new file mode 100644
+index 0000000..c1ef14b
+--- /dev/null
++++ b/src/test/java/com/nvidia/rtxremix/minecraft/terrain/capture/MediumShellTest.java
+@@ -0,0 +1,114 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.nvidia.rtxremix.minecraft.terrain.capture;
++
++import net.minecraft.core.Direction;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Random;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class MediumShellTest {
++
++    private static final int SIZE = 4;
++    private static final int AIR = 0, MEDIUM = 1, OTHER_MEDIUM = 2, SLAB = 3;
++    private static final float INSET = BlockQuadEmitter.CONTACT_FACE_INSET;
++    private static final float PUSH = BlockQuadEmitter.SHARED_FACE_PUSH;
++
++    /** A small world of air, the medium, a second medium and blocks that take a push. */
++    private record World(int[] blocks) implements MediumShell.Cells {
++        int at(int x, int y, int z) {
++            if ((x | y | z) < 0 || x >= SIZE || y >= SIZE || z >= SIZE) return AIR;
++            return blocks[(y * SIZE + z) * SIZE + x];
++        }
++
++        @Override
++        public boolean holds(int x, int y, int z) {
++            return at(x, y, z) == MEDIUM;
++        }
++
++        @Override
++        public float sideShift(int x, int y, int z, Direction side) {
++            return switch (at(x + side.getStepX(), y + side.getStepY(), z + side.getStepZ())) {
++                case OTHER_MEDIUM -> -INSET;
++                case SLAB -> PUSH;
++                default -> 0f;
++            };
++        }
++
++        List<float[]> quads() {
++            List<float[]> quads = new ArrayList<>();
++            for (int x = 0; x < SIZE; x++) for (int y = 0; y < SIZE; y++) for (int z = 0; z < SIZE; z++) {
++                if (!holds(x, y, z)) continue;
++                for (Direction side : Direction.values()) {
++                    if (holds(x + side.getStepX(), y + side.getStepY(), z + side.getStepZ())) continue;
++                    float[] quad = face(x, y, z, side);
++                    MediumShell.moveCorners(quad, x, y, z, this);
++                    quads.add(quad);
++                }
++            }
++            return quads;
++        }
++    }
++
++    private static float[] face(int x, int y, int z, Direction side) {
++        int axis = side.getAxis().ordinal();
++        int[] cell = {x, y, z};
++        int[][] around = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
++        float[] quad = new float[12];
++        for (int v = 0; v < 4; v++) {
++            quad[v * 3 + axis] = cell[axis] + (side.getAxisDirection() == Direction.AxisDirection.POSITIVE ? 1 : 0);
++            quad[v * 3 + (axis + 1) % 3] = cell[(axis + 1) % 3] + around[v][0];
++            quad[v * 3 + (axis + 2) % 3] = cell[(axis + 2) % 3] + around[v][1];
++        }
++        return quad;
++    }
++
++    private static String corner(float[] quad, int v) {
++        return quad[v * 3] + "," + quad[v * 3 + 1] + "," + quad[v * 3 + 2];
++    }
++
++    /** A surface is closed when each edge is used an even number of times. */
++    private static void assertClosed(List<float[]> quads, String world) {
++        Map<String, Integer> edges = new HashMap<>();
++        for (float[] quad : quads) {
++            for (int v = 0; v < 4; v++) {
++                String a = corner(quad, v), b = corner(quad, (v + 1) % 4);
++                edges.merge(a.compareTo(b) < 0 ? a + "|" + b : b + "|" + a, 1, Integer::sum);
++            }
++        }
++        edges.forEach((edge, uses) -> assertEquals(0, uses % 2, () -> "open edge " + edge + " in " + world));
++    }
++
++    @Test
++    void theShellStaysClosedWhateverTouchesIt() {
++        Random random = new Random(26_3);
++        for (int round = 0; round < 3000; round++) {
++            int[] blocks = new int[SIZE * SIZE * SIZE];
++            for (int i = 0; i < blocks.length; i++) {
++                blocks[i] = random.nextInt(4);
++            }
++            assertClosed(new World(blocks).quads(), "round " + round);
++        }
++    }
++
++    @Test
++    void aBlockAgainstWaterDrawsItsFrontOnlyAsWideAsItself() {
++        int[] blocks = new int[SIZE * SIZE * SIZE];
++        blocks[1] = MEDIUM;
++        blocks[2] = OTHER_MEDIUM;
++        float[] front = face(1, 0, 0, Direction.NORTH);
++        MediumShell.moveCorners(front, 1, 0, 0, new World(blocks));
++        float widest = Math.max(Math.max(front[0], front[3]), Math.max(front[6], front[9]));
++        assertEquals(2f - INSET, widest);
++        assertTrue(front[2] == 0f && front[5] == 0f, "the front itself does not move");
++    }
++}
+diff --git a/src/test/java/com/nvidia/rtxremix/minecraft/texture/LabPBRConverterTest.java b/src/test/java/com/nvidia/rtxremix/minecraft/texture/LabPBRConverterTest.java
+index dced63c..211e9e4 100644
+--- a/src/test/java/com/nvidia/rtxremix/minecraft/texture/LabPBRConverterTest.java
++++ b/src/test/java/com/nvidia/rtxremix/minecraft/texture/LabPBRConverterTest.java
+@@ -4,6 +4,7 @@
+  */
+ package com.nvidia.rtxremix.minecraft.texture;
+ 
++import com.mojang.blaze3d.platform.NativeImage;
+ import org.junit.jupiter.api.Test;
+ 
+ import java.nio.ByteBuffer;
+@@ -13,6 +14,28 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
+ 
+ class LabPBRConverterTest {
+ 
++    @Test
++    void aSpriteWithHolesTakesNoReliefAndItsSolidNeighbourKeepsIts() {
++        // A 4x2 atlas: a flame with one transparent texel on the left, a solid brick on the right.
++        byte[] albedo = new byte[4 * 2 * 4];
++        java.util.Arrays.fill(albedo, (byte) 255);
++        albedo[3] = 0;
++        byte[] height = new byte[4 * 2];
++        java.util.Arrays.fill(height, (byte) 255);
++        try (NativeImage relief = new NativeImage(2, 2, true)) {
++            for (int i = 0; i < 4; i++) relief.setPixelABGR(i % 2, i / 2, 100 << 24);
++
++            LabPBRConverter.blitHeight(height, 4, albedo, relief, 0, 0, 2, 2);
++            LabPBRConverter.blitHeight(height, 4, albedo, relief, 2, 0, 2, 2);
++        }
++
++        for (int y = 0; y < 2; y++) {
++            for (int x = 0; x < 4; x++) {
++                assertEquals(x < 2 ? 255 : 100, unsigned(height[y * 4 + x]), "texel " + x + "," + y);
++            }
++        }
++    }
++
+     @Test
+     void applyAoToPatchSamplesTheAoTableAtTheUploadSourceOffset() {
+         ByteBuffer src = ByteBuffer.allocate(8);

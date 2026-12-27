@@ -1,0 +1,100 @@
+{
+    "minecraft":  "26.3",
+    "loader":  "0.20.1",
+    "main_class":  "net.fabricmc.loader.impl.launch.knot.KnotClient",
+    "fabric_jvm":  [
+                       "-XX:+UnlockDiagnosticVMOptions",
+                       "-XX:-UseBASE64Intrinsics",
+                       "-DFabricMcEmu= net.minecraft.client.main.Main "
+                   ],
+    "version":  {
+                    "path":  "version.json",
+                    "url":  "https://piston-meta.mojang.com/v1/packages/8a56e718e635b6285e362744be29149f3402cc6c/26.3.json",
+                    "sha1":  "8a56e718e635b6285e362744be29149f3402cc6c"
+                },
+    "libraries":  [
+                      {
+                          "path":  "org/ow2/asm/asm/9.10.1/asm-9.10.1.jar",
+                          "url":  "https://maven.fabricmc.net/org/ow2/asm/asm/9.10.1/asm-9.10.1.jar",
+                          "size":  126151,
+                          "sha1":  "ada2141c0cc52ee8f5c48cd5fa4ce0e794f22236"
+                      },
+                      {
+                          "path":  "org/ow2/asm/asm-analysis/9.10.1/asm-analysis-9.10.1.jar",
+                          "url":  "https://maven.fabricmc.net/org/ow2/asm/asm-analysis/9.10.1/asm-analysis-9.10.1.jar",
+                          "size":  35140,
+                          "sha1":  "8d49f14d51f632cb1d87c88d1ceaf50db0d8af1b"
+                      },
+                      {
+                          "path":  "org/ow2/asm/asm-commons/9.10.1/asm-commons-9.10.1.jar",
+                          "url":  "https://maven.fabricmc.net/org/ow2/asm/asm-commons/9.10.1/asm-commons-9.10.1.jar",
+                          "size":  74840,
+                          "sha1":  "4229e4c55fd8e01c23f9fe9884075cc628aacc50"
+                      },
+                      {
+                          "path":  "org/ow2/asm/asm-tree/9.10.1/asm-tree-9.10.1.jar",
+                          "url":  "https://maven.fabricmc.net/org/ow2/asm/asm-tree/9.10.1/asm-tree-9.10.1.jar",
+                          "size":  51958,
+                          "sha1":  "e244332a17564c1d1572449399a842de35881be2"
+                      },
+                      {
+                          "path":  "org/ow2/asm/asm-util/9.10.1/asm-util-9.10.1.jar",
+                          "url":  "https://maven.fabricmc.net/org/ow2/asm/asm-util/9.10.1/asm-util-9.10.1.jar",
+                          "size":  95628,
+                          "sha1":  "7bb9d450e8d4cbf9f9e04096c44bbfe7fba80b15"
+                      },
+                      {
+                          "path":  "net/fabricmc/sponge-mixin/0.17.5+mixin.0.8.7/sponge-mixin-0.17.5+mixin.0.8.7.jar",
+                          "url":  "https://maven.fabricmc.net/net/fabricmc/sponge-mixin/0.17.5+mixin.0.8.7/sponge-mixin-0.17.5+mixin.0.8.7.jar",
+                          "size":  1551593,
+                          "sha1":  "0cef8519a91129d0c21fa03bb9378f0e8ca810e5"
+                      },
+                      {
+                          "path":  "net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar",
+                          "url":  "https://maven.fabricmc.net/net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar",
+                          "size":  null,
+                          "sha1":  "7c7f9831e9f27b303d5d08decb5f4258a9f03296"
+                      }
+                  ],
+    "mods":  [
+                 {
+                     "version":  "0.170.0+26.3",
+                     "name":  "fabric-api",
+                     "sha512":  "a6788f663f7ab3744611952a1515d61373beb09d8db2f2646003c0260773da8300f6081eb8b67d485a2a7472b42093b85fb8fade63c4cd0284e24c755c49e854",
+                     "path":  "fabric-api-0.170.0+26.3.jar",
+                     "url":  "https://cdn.modrinth.com/data/P7dR8mSH/versions/uim1dISX/fabric-api-0.170.0%2B26.3.jar",
+                     "size":  1838256
+                 },
+                 {
+                     "version":  "0.50.0",
+                     "name":  "flashback",
+                     "sha512":  "0b1aec8e2374a026f9066f4fd3d296e291223a49b5f5c4b9472ddf9fdfb2e92f13f278b8af70c25456ff57ce96606b3c53ef03b8c15a7de32c31c7aa1c16606a",
+                     "path":  "Flashback-0.50.0-for-MC26.3.jar",
+                     "url":  "https://cdn.modrinth.com/data/4das1Fjq/versions/U1mfuj15/Flashback-0.50.0-for-MC26.3.jar",
+                     "size":  201058728
+                 }
+             ],
+    "rtx":  {
+                "version":  "v0.4.0-pre.16",
+                "name":  "rtx-remix-renderer",
+                "entry":  "mods/rtx-remix-renderer-0.4.0-pre.16-202612241419-c90192e-win64.jar",
+                "sha256":  "096ac1420c9d148491fbed25ad23b6c7965bdddb2b03cc53c365f9b93554ce70",
+                "path":  "rtx-remix-renderer-0.4.0-pre.16-202612241419-c90192e-win64.zip",
+                "url":  "https://github.com/kazumasa200/rtx-remix-minecraft-26-3/releases/download/v0.4.0-pre.16/rtx-remix-renderer-0.4.0-pre.16-202612241419-c90192e-win64.zip",
+                "size":  508426933
+            },
+    "art":  {
+                "version":  "0.58.0",
+                "name":  "rtx_remix_minecraft_texture_resourcepack",
+                "sha256":  "f1d1bd62fe108b464b1331281723a058dbace5aee12bd886e0e5566cedd13c36",
+                "path":  "rtx_remix_minecraft_texture_resourcepack@0.58.0.7z",
+                "url":  "https://d1oqksizpb0e3d.cloudfront.net/rtx_remix_minecraft_texture_resourcepack@0.58.0.7z",
+                "size":  15672856
+            },
+    "java":  {
+                 "path":  "java.zip",
+                 "url":  "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jre_x64_windows_hotspot_25.0.5.1_2.zip",
+                 "sha256":  "3260a1b9899f30ac80d737daafc053042c525249f52d066101fbf81d78d73f25",
+                 "size":  58599439
+             }
+}

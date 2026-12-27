@@ -1,0 +1,6 @@
+version:5023
+lang:zh_tw
+onboardAccessibility:false
+skipMultiplayerWarning:true
+resourcePacks:["vanilla","fabric","file/rtx-remix-art"]
+incompatibleResourcePacks:["file/rtx-remix-art"]

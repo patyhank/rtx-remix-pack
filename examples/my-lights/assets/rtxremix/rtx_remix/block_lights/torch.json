@@ -1,0 +1,21 @@
+{
+  "blocks": [
+    "minecraft:torch"
+  ],
+  "light": {
+    "type": "sphere",
+    "position": {
+      "type": "offset",
+      "x": 0.5,
+      "y": 0.7,
+      "z": 0.5
+    },
+    "radius": 0.2,
+    "intensity": 1500,
+    "color": [
+      0.1,
+      0.4,
+      1
+    ]
+  }
+}
